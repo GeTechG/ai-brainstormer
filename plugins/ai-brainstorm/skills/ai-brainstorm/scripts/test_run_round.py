@@ -138,5 +138,114 @@ class AdversarialRegression(unittest.TestCase):
         self.assertIsNone(rr._validate_ledger_block(block, "responses"))
 
 
+def _opencode_event(ev_type, session_id, part):
+    return json.dumps({"type": ev_type, "timestamp": 1788893338749,
+                       "sessionID": session_id, "part": part})
+
+
+class OpencodeStreamParsing(unittest.TestCase):
+    SID = "ses_f7da5f2ddffe1tJKjtlv4RoLBZ"
+
+    def _step_finish(self, tokens, cost):
+        part = {"type": "step-finish", "reason": "stop", "tokens": tokens,
+                "cost": cost}
+        return _opencode_event("step_finish", self.SID, part)
+
+    def _step(self, inp, out, reasoning, cache_read, cache_write, cost):
+        tokens = {"total": inp + out + reasoning + cache_read + cache_write,
+                  "input": inp, "output": out, "reasoning": reasoning,
+                  "cache": {"write": cache_write, "read": cache_read}}
+        return self._step_finish(tokens, cost)
+
+    def test_single_step_probe_shape(self):
+        # Mirrors a real `opencode run --format json` reply: step_start, one
+        # text event, one step_finish.
+        stream = "\n".join([
+            _opencode_event("step_start", self.SID, {"type": "step-start"}),
+            _opencode_event("text", self.SID,
+                            {"type": "text", "text": "OK"}),
+            self._step(497, 3, 18, 6720, 0, 0.000143325),
+        ])
+        verdict, sid, tokens, cost = rr._parse_opencode_stream(stream)
+        self.assertEqual(verdict, "OK")
+        self.assertEqual(sid, self.SID)
+        self.assertEqual(tokens, {"input": 497, "output": 21, "cache_read": 6720,
+                                  "cache_creation": 0, "total": 7238})
+        self.assertEqual(cost, 0.000143)
+
+    def test_multi_step_sums_tokens_and_cost(self):
+        stream = "\n".join([
+            _opencode_event("step_start", self.SID, {"type": "step-start"}),
+            _opencode_event("text", self.SID, {"type": "text", "text": "part 1"}),
+            self._step(100, 10, 0, 200, 0, 0.001),
+            _opencode_event("text", self.SID, {"type": "text", "text": "part 2"}),
+            self._step(50, 5, 5, 30, 7, 0.002),
+        ])
+        verdict, sid, tokens, cost = rr._parse_opencode_stream(stream)
+        self.assertEqual(verdict, "part 1\npart 2")
+        self.assertEqual(tokens, {"input": 150, "output": 20, "cache_read": 230,
+                                  "cache_creation": 7, "total": 407})
+        self.assertEqual(cost, 0.003)
+
+    def test_no_cost_reports_none(self):
+        part = {"type": "step-finish", "reason": "stop",
+                "tokens": {"input": 1, "output": 1}}
+        stream = "\n".join([
+            _opencode_event("text", self.SID, {"type": "text", "text": "x"}),
+            _opencode_event("step_finish", self.SID, part),
+        ])
+        verdict, _, tokens, cost = rr._parse_opencode_stream(stream)
+        self.assertEqual(verdict, "x")
+        self.assertEqual(tokens["total"], 2)
+        self.assertIsNone(cost)
+
+    def test_timeout_partial_text_recovered(self):
+        # A killed run may have printed text events but no step_finish.
+        stream = _opencode_event("text", self.SID,
+                                 {"type": "text", "text": "partial"})
+        verdict, sid, tokens, cost = rr._parse_opencode_stream(stream)
+        self.assertEqual(verdict, "partial")
+        self.assertEqual(sid, self.SID)
+        self.assertIsNone(tokens)
+        self.assertIsNone(cost)
+
+    def test_fallback_text_part_shape(self):
+        # Event-shape drift: text under a non-"text" top-level type (e.g.
+        # message.part.updated) is used only when no primary text event exists.
+        primary = _opencode_event("text", self.SID,
+                                  {"type": "text", "text": "primary"})
+        updated = _opencode_event("message.part.updated", self.SID,
+                                  {"type": "text", "text": "primary"})
+        verdict, _, _, _ = rr._parse_opencode_stream(primary + "\n" + updated)
+        self.assertEqual(verdict, "primary")  # not counted twice
+        verdict, _, _, _ = rr._parse_opencode_stream(updated)
+        self.assertEqual(verdict, "primary")  # fallback still finds it
+
+    def test_non_text_parts_ignored(self):
+        tool = _opencode_event("message.part.updated", self.SID,
+                               {"type": "tool", "tool": "bash",
+                                "state": {"status": "completed"}})
+        reasoning = _opencode_event("reasoning", self.SID,
+                                    {"type": "reasoning", "text": "hmm"})
+        verdict, _, _, _ = rr._parse_opencode_stream(tool + "\n" + reasoning)
+        self.assertEqual(verdict, "")
+
+    def test_session_id_updates_across_events(self):
+        new_sid = "ses_new"
+        stream = "\n".join([
+            _opencode_event("step_start", self.SID, {"type": "step-start"}),
+            _opencode_event("text", new_sid, {"type": "text", "text": "hi"}),
+        ])
+        _, sid, _, _ = rr._parse_opencode_stream(stream)
+        self.assertEqual(sid, new_sid)
+
+    def test_empty_or_garbage_stream(self):
+        verdict, sid, tokens, cost = rr._parse_opencode_stream("")
+        self.assertEqual((verdict, sid, tokens, cost), ("", None, None, None))
+        verdict, sid, tokens, cost = rr._parse_opencode_stream(
+            "some warning line\nnot json\n")
+        self.assertEqual((verdict, sid, tokens, cost), ("", None, None, None))
+
+
 if __name__ == "__main__":
     unittest.main()

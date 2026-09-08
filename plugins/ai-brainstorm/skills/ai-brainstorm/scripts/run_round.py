@@ -2,7 +2,7 @@
 """
 run_round.py - run one round of an AI brainstorm.
 
-Invokes each participating CLI agent (claude, codex, ...) in PARALLEL,
+Invokes each participating CLI agent (claude, codex, opencode, ...) in PARALLEL,
 capturing each agent's verdict text and its CLI session id.
 This is the mechanical core of the ai-brainstorm skill: the orchestrator
 (Claude running the skill) decides *what* prompt each agent gets and *whether*
@@ -31,7 +31,9 @@ ROUND CONFIG JSON
     {"name": "claude", "cli": "claude", "model": null, "effort": null,
      "session_id": null, "prompt_file": "/abs/prompt-claude.md"},
     {"name": "codex",  "cli": "codex",  "model": null, "effort": null,
-     "session_id": null, "prompt_file": "/abs/prompt-codex.md"}
+     "session_id": null, "prompt_file": "/abs/prompt-codex.md"},
+    {"name": "opencode", "cli": "opencode", "model": null, "effort": null,
+     "session_id": null, "prompt_file": "/abs/prompt-opencode.md"}
   ]
 }
   - session_id null/absent  -> fresh session (round 1)
@@ -40,7 +42,9 @@ ROUND CONFIG JSON
   - effort null/absent      -> the CLI's default reasoning effort; else the
                                reasoning-effort level (claude: low|medium|high|
                                xhigh|max via --effort; codex: minimal|low|medium|
-                               high via -c model_reasoning_effort=...)
+                               high via -c model_reasoning_effort=...; opencode:
+                               a provider-specific --variant level, e.g.
+                               minimal|low|medium|high|max)
 
 RESULT JSON (printed to stdout)
 {
@@ -59,10 +63,10 @@ RESULT JSON (printed to stdout)
                 "cache_creation": 0, "total": 40812},
      "error": null}
 
-`cost_usd` is the dollar cost when the CLI reports one (claude), else null
-(codex reports none). `tokens` is a normalized usage summary for both CLIs, so
-cost can be logged symmetrically even when `cost_usd` is null. Either may be
-null if the CLI did not report usage.
+`cost_usd` is the dollar cost when the CLI reports one (claude and opencode),
+else null (codex reports none). `tokens` is a normalized usage summary for all
+CLIs, so cost can be logged symmetrically even when `cost_usd` is null. Either
+may be null if the CLI did not report usage.
   ]
 }
 
@@ -552,6 +556,104 @@ def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
 
 
 # --------------------------------------------------------------------------
+# opencode
+# --------------------------------------------------------------------------
+
+def _parse_opencode_stream(stdout):
+    """Parse `opencode run --format json` JSONL events.
+
+    Every event carries a top-level `sessionID`. Assistant text arrives as
+    `type: "text"` events (`part.text`); each `type: "step_finish"` event
+    carries that step's `tokens` (input/output/reasoning/cache.{read,write}) and
+    dollar `cost` - these are summed over the run. `reasoning` counts as output.
+    As a fallback (for event-shape drift across versions), `part.type == "text"`
+    payloads under any other top-level type are collected too, but only used
+    when no primary text event was seen - so the same text is never counted
+    twice.
+
+    Returns (verdict, session_id, tokens_summary_or_None, cost_usd_or_None).
+    """
+    session_id = None
+    cost = 0.0
+    saw_cost = False
+    totals = {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}
+    text_parts = []
+    fallback_parts = []
+
+    for ev in _iter_json_lines(stdout):
+        if isinstance(ev.get("sessionID"), str):
+            session_id = ev["sessionID"]
+        part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+        if ev.get("type") == "text" and isinstance(part.get("text"), str):
+            text_parts.append(part["text"])
+        elif (part.get("type") == "text" and isinstance(part.get("text"), str)
+              and ev.get("type") != "text"):
+            fallback_parts.append(part["text"])
+        if ev.get("type") == "step_finish":
+            tokens = part.get("tokens")
+            if isinstance(tokens, dict):
+                cache = tokens.get("cache")
+                cache = cache if isinstance(cache, dict) else {}
+                totals["input"] += int(tokens.get("input") or 0)
+                totals["output"] += (int(tokens.get("output") or 0)
+                                     + int(tokens.get("reasoning") or 0))
+                totals["cache_read"] += int(cache.get("read") or 0)
+                totals["cache_creation"] += int(cache.get("write") or 0)
+            if isinstance(part.get("cost"), (int, float)):
+                cost += float(part["cost"])
+                saw_cost = True
+
+    verdict = "\n".join(text_parts).strip()
+    if not verdict and fallback_parts:
+        verdict = "\n".join(fallback_parts).strip()
+    total = sum(totals.values())
+    tokens_summary = dict(totals, total=total) if total else None
+    return verdict, session_id, tokens_summary, (round(cost, 6) if saw_cost else None)
+
+
+def run_opencode(agent, project_dir, prompt_text, timeout):
+    """Run the opencode CLI headless (`opencode run`), read-only via `plan`.
+
+    The prompt is fed on stdin (opencode reads it when stdin is not a TTY);
+    `--format json` streams the JSONL events `_parse_opencode_stream` reads.
+    The session id is the top-level `sessionID` - feed it back via `-s <id>`
+    for later rounds.
+
+    Read-only guarantee: the built-in `plan` agent denies file-editing tools
+    (`Bash` stays available for read-only use, like the claude runner - this is
+    not an OS sandbox like codex's). The prompt instructions and the post-run
+    git guard are the backstops. `--variant` is opencode's reasoning-effort
+    override (provider-specific level, e.g. minimal|low|medium|high|max).
+    """
+    cmd = ["opencode", "run", "--format", "json", "--agent", "plan"]
+    if agent.get("session_id"):
+        # resume keeps the original session's working directory.
+        cmd += ["-s", agent["session_id"]]
+    if agent.get("model"):
+        # opencode model format: provider/model, e.g. anthropic/claude-opus-4-8
+        cmd += ["-m", agent["model"]]
+    if agent.get("effort"):
+        cmd += ["--variant", agent["effort"]]
+
+    code, out, err, secs, timed_out = _run(cmd, project_dir, prompt_text, timeout)
+
+    verdict, session_id, tokens, cost_usd = _parse_opencode_stream(out)
+    ok = bool(verdict) and not timed_out
+    error = None
+    if timed_out and not verdict:
+        error = "timed out after %ds (no answer recovered)" % timeout
+    elif timed_out:
+        error = "timed out after %ds (partial answer recovered)" % timeout
+    elif not verdict:
+        tail = (err or out)[-600:].strip()
+        error = "opencode produced no assistant text. tail: " + tail
+    return _result(agent, code, secs, timed_out, out, err, ok=ok,
+                   verdict=verdict,
+                   session_id=session_id or agent.get("session_id"),
+                   cost_usd=cost_usd, tokens=tokens, error=error)
+
+
+# --------------------------------------------------------------------------
 # shared
 # --------------------------------------------------------------------------
 
@@ -645,10 +747,10 @@ def run_agent(agent, cfg):
     sys.stderr.write("  [%s] starting (%s)...\n" % (agent["name"], cli))
     sys.stderr.flush()
 
-    if cli not in ("claude", "codex"):
+    if cli not in ("claude", "codex", "opencode"):
         return _result(agent, -1, 0.0, False, "", "", ok=False, verdict="",
                        session_id=agent.get("session_id"), cost_usd=None,
-                       error="unknown cli: %s (expected claude or codex)" % cli)
+                       error="unknown cli: %s (expected claude, codex or opencode)" % cli)
 
     def _stamp_prompt_telemetry(res, active_prompt):
         res["prompt_chars"] = len(active_prompt)
@@ -662,6 +764,10 @@ def run_agent(agent, cfg):
         if cli == "claude":
             return _stamp_prompt_telemetry(
                 run_claude(active_agent, project_dir, active_prompt, timeout),
+                active_prompt)
+        if cli == "opencode":
+            return _stamp_prompt_telemetry(
+                run_opencode(active_agent, project_dir, active_prompt, timeout),
                 active_prompt)
         last_msg = os.path.join(raw_dir, "round-%s-%s.codex-last.txt"
                                 % (rnd, agent["name"]))
@@ -757,7 +863,7 @@ def run_agent(agent, cfg):
 
 def do_check(probe_claude=True):
     report = {"ok": True, "clis": {}}
-    for cli in ("claude", "codex"):
+    for cli in ("claude", "codex", "opencode"):
         path = shutil.which(cli)
         info = {"installed": bool(path), "path": path, "version": None}
         if path:
@@ -786,6 +892,27 @@ def do_check(probe_claude=True):
                 report["ok"] = False
         except Exception as exc:
             report["clis"]["codex"]["auth"] = "could not check: %s" % exc
+
+    # opencode lists configured provider credentials for free (no paid probe).
+    # A count of 0 is only a warning, not a failure: opencode also accepts
+    # provider API keys via environment variables, which `auth list` does not
+    # show; auth is then verified implicitly by the first real round.
+    if report["clis"]["opencode"]["installed"]:
+        try:
+            st = subprocess.run(["opencode", "auth", "list"],
+                                capture_output=True, text=True, timeout=20)
+            text = (st.stdout + st.stderr).strip()
+            match = re.search(r"(\d+)\s+credentials?\b", text)
+            if match:
+                count = int(match.group(1))
+                report["clis"]["opencode"]["auth"] = (
+                    "%d provider credential(s) configured" % count)
+            else:
+                report["clis"]["opencode"]["auth"] = (
+                    "could not parse auth status (exit %s); provider API keys "
+                    "via env vars are still fine" % st.returncode)
+        except Exception as exc:
+            report["clis"]["opencode"]["auth"] = "could not check: %s" % exc
 
     # claude has no headless auth-status command, so auth/connectivity requires
     # a tiny paid round-trip unless the caller explicitly opts out.

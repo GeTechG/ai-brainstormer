@@ -19,9 +19,9 @@ description: >-
 # AI Brainstorm
 
 You are the **orchestrator** of a structured review between AI agents. The
-agents are real CLI sessions (`claude`, `codex`) launched inside the user's
-project, so each has the full project context, skills, and MCP servers — as if
-the user opened that CLI themselves.
+agents are real CLI sessions (`claude`, `codex`, `opencode`) launched inside
+the user's project, so each has the full project context, skills, and MCP
+servers — as if the user opened that CLI themselves.
 
 The brainstorm is asymmetric, which keeps it both rigorous and cheap:
 
@@ -97,7 +97,8 @@ These are what make the brainstorm trustworthy.
 1. **Only you write curated files inside `brainstorms/`.** Agents are instructed
    not to write there. `codex` inherits the user's global Codex permissions;
    `claude` relies on disabled editing tools plus prompt instructions (`Bash`
-   stays enabled, so this is not an OS guarantee). Every curated file is
+   stays enabled, so this is not an OS guarantee); `opencode` runs as its
+   built-in read-only `plan` agent (edit tools denied). Every curated file is
    written by you.
 2. **Agents must not read `brainstorms/`,** and must stay inside the project
    directory. Each agent's prompt enforces this. It keeps round 1 genuinely
@@ -106,9 +107,10 @@ These are what make the brainstorm trustworthy.
    Codex permissions so MCP and network settings have one source of truth; the
    prompt still forbids writes. The `claude` CLI runs with its file-editing tools
    (`Write`/`Edit`/`MultiEdit`/`NotebookEdit`) disabled, but `Bash` stays enabled
-   for read-only investigation. For both agents, run brainstorms on a **clean git
-   working tree** and treat the runner's post-run git guard as the enforcement
-   backstop. Verdicts are captured from output — agents never need to write a file.
+   for read-only investigation; `opencode` runs as its built-in read-only
+   `plan` agent. For all agents, run brainstorms on a **clean git working tree**
+   and treat the runner's post-run git guard as the enforcement backstop.
+   Verdicts are captured from output — agents never need to write a file.
 4. **Information flow is one-directional and minimal.** Judges see the lead's
    answer; they never see each other, nor each other's critiques. The lead sees
    the judges' *critiques, including the constructive `## Your proposed solution`
@@ -187,8 +189,8 @@ Tell the user what is happening between phases — a round takes minutes.
    follow the "Symmetric deliberation" section for the loop and finalize.
 
 3. **Assign roles** (`adversarial_review`). Default: two agents — `claude` as the
-   **lead**, `codex` as a **judge**. The user may swap them, or add more judges.
-   There is exactly one lead and one or more judges.
+   **lead**, `codex` as a **judge**. The user may swap them, add more judges, or
+   put `opencode` in any role. There is exactly one lead and one or more judges.
 
    Judging presets:
    - `cheap` (default): one judge. Lowest cost; lower confidence when a strong
@@ -205,21 +207,25 @@ Tell the user what is happening between phases — a round takes minutes.
    (the default) means that CLI's own default model — whatever the user has
    configured, with no override. If the user names a model in their request, set
    the relevant agent's `model` to that string verbatim — the runner forwards it
-   as `claude --model <m>` / `codex -m <m>`. The user may set it globally ("run
-   the brainstorm on opus"), per role ("lead on opus, judge on gpt-5-codex"), or
-   per named agent. Use each CLI's own model names/aliases: for a `claude` agent,
-   an alias like `opus`/`sonnet`/`haiku` or a full id like `claude-opus-4-8`; for
-   a `codex` agent, a Codex model name like `gpt-5-codex`. Leave `model: null`
-   for any agent the user did not single out — do not invent a model the user did
-   not ask for.
+   as `claude --model <m>` / `codex -m <m>` / `opencode -m <m>`. The user may set
+   it globally ("run the brainstorm on opus"), per role ("lead on opus, judge on
+   gpt-5-codex"), or per named agent. Use each CLI's own model names/aliases: for
+   a `claude` agent, an alias like `opus`/`sonnet`/`haiku` or a full id like
+   `claude-opus-4-8`; for a `codex` agent, a Codex model name like
+   `gpt-5-codex`; for an `opencode` agent, a `provider/model` pair like
+   `anthropic/claude-opus-4-8` or `openai/gpt-5-codex` (`opencode models` lists
+   them). Leave `model: null` for any agent the user did not single out — do not
+   invent a model the user did not ask for.
 
    **Reasoning effort (per agent).** Each agent's `effort` field selects its
    reasoning-effort level; `null` (the default) means the CLI's own default
    effort — no override. If the user asks for more/less thinking (globally, per
    role, or per agent), set the relevant agent's `effort` and the runner forwards
-   it as `claude --effort <e>` / `codex -c model_reasoning_effort=<e>`. Use each
-   CLI's own levels: for a `claude` agent, `low|medium|high|xhigh|max`; for a
-   `codex` agent, `minimal|low|medium|high`.
+   it as `claude --effort <e>` / `codex -c model_reasoning_effort=<e>` /
+   `opencode --variant <e>`. Use each CLI's own levels: for a `claude` agent,
+   `low|medium|high|xhigh|max`; for a `codex` agent, `minimal|low|medium|high`;
+   for an `opencode` agent, a provider-specific `--variant` level such as
+   `minimal|low|medium|high|max`.
 
    **Do not set `effort` unless the user explicitly asked for it.** When unset,
    each CLI runs at its own configured default, which is usually the
@@ -233,11 +239,11 @@ Tell the user what is happening between phases — a round takes minutes.
    python3 <skill-dir>/scripts/run_round.py --check
    ```
    If a CLI is missing or unauthenticated, stop and tell the user how to fix it
-   (`codex` needs `codex login`; `claude` needs a normal Claude Code login).
-   This includes a tiny paid Claude probe because Claude Code has no free
-   headless auth-status command. Use `--no-probe-claude` only when the user
-   explicitly wants a free install/version check. Suggest they run the fix as
-   `! <command>` in the prompt.
+   (`codex` needs `codex login`; `claude` needs a normal Claude Code login;
+   `opencode` needs `opencode auth login` or provider API keys). This includes a
+   tiny paid Claude probe because Claude Code has no free headless auth-status
+   command. Use `--no-probe-claude` only when the user explicitly wants a free
+   install/version check. Suggest they run the fix as `! <command>` in the prompt.
 
 5. **Create the brainstorm.** Invent a short kebab-case `slug`. Create
    `brainstorms/<slug>/` with a `sessions/<agent>/` subdir per agent and a
@@ -514,7 +520,8 @@ write; the script just runs whatever agents the config lists.
   previous round for every later turn (resumes that session).
 - `model`: `null` uses the CLI's default model.
 - `effort`: `null` uses the CLI's default reasoning effort; else a per-CLI level
-  (claude: `low|medium|high|xhigh|max`; codex: `minimal|low|medium|high`).
+  (claude: `low|medium|high|xhigh|max`; codex: `minimal|low|medium|high`;
+  opencode: a provider-specific `--variant` level).
 - `timeout_seconds`: per-agent wall-clock cap; 1800 (30 min) is a safe default.
   Agents in a round run in parallel, so wall time is the slowest agent.
 
@@ -544,8 +551,9 @@ Use `verdict` to write the session file; carry `session_id` into the next
 round; record timing/cost plus `prompt_chars`/`prompt_hash` in `log.md`. Use
 the prompt telemetry to verify that section-id delta rounds are actually
 shrinking prompts in A/B comparisons. For cost, log `cost_usd` when present
-(claude) and log token categories separately when it is null (codex reports no
-dollar cost) — do not present `tokens.total` as money. If `ok` is false, read
+(claude, opencode) and log token categories separately when it is null (codex
+reports no dollar cost) — do not present `tokens.total` as money. If `ok` is
+false, read
 `error`, `attempts`, `ledger_validation_error` when present, and the matching
 `.raw/round-N-<agent>.attemptK.*.log` files to diagnose. Always inspect
 `git_guard`: if `mutated_tree` is true, stop the brainstorm and tell the user
@@ -573,9 +581,11 @@ worktree or copy.
 - **Cost.** Each round is real CLI usage. Judge turns run every judge; lead
   turns run one model. Mention this if the user is cost-sensitive, and offer to
   set judges to a cheaper model.
-- **Token accounting.** Claude and Codex usage schemas differ. Treat Codex cache
-  fields as provisional until measured against a real `turn.completed.usage`
-  sample; do not claim exact dollar cost for Codex.
+- **Token accounting.** Claude, Codex and opencode usage schemas differ. Treat
+  Codex cache fields as provisional until measured against a real
+  `turn.completed.usage` sample; do not claim exact dollar cost for Codex.
+  opencode reports a per-step dollar cost and token counts
+  (input/output/reasoning/cache), summed by the runner across steps.
 - **Prompt caching.** Do not claim precise per-block cache attribution. Repeated
   static prompt text increases observed context and may create cache-write
   tokens, but treat the effect as a measured hypothesis using `prompt_chars`,

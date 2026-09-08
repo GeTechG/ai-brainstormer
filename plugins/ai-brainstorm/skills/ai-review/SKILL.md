@@ -1,18 +1,18 @@
 ---
 name: ai-review
 description: >-
-  Cross-model adversarial code review for Claude Code or Codex. A read-only
-  judge from the other model family reviews changes in a clean CLI session; the
-  live respondent fixes or rebuts findings round by round until no important
-  issues remain. Use for independent review, audit, sign-off, pull requests,
-  branches, uncommitted changes, or requests such as "have another model review
-  this diff". Supports full review with an auditable findings ledger; lite mode
-  for a fast, low-token pre-commit pass; full-codebase mode with parallel judge
-  specialists; and dual diff-only mode with two fresh independent reviewers for
-  critical schemas, migrations, APIs, wire formats, vendored patches, or
-  security-sensitive changes. Trigger lite mode for quick/lightweight review,
-  full-codebase mode for whole-project audits, and dual mode for two-reviewer,
-  frozen-diff, or clean-context requests.
+  Cross-model adversarial code review for Claude Code, Codex, or opencode. A
+  read-only judge from the other model family reviews changes in a clean CLI
+  session; the live respondent fixes or rebuts findings round by round until no
+  important issues remain. Use for independent review, audit, sign-off, pull
+  requests, branches, uncommitted changes, or requests such as "have another
+  model review this diff". Supports full review with an auditable findings
+  ledger; lite mode for a fast, low-token pre-commit pass; full-codebase mode
+  with parallel judge specialists; and dual diff-only mode with two fresh
+  independent reviewers for critical schemas, migrations, APIs, wire formats,
+  vendored patches, or security-sensitive changes. Trigger lite mode for
+  quick/lightweight review, full-codebase mode for whole-project audits, and
+  dual mode for two-reviewer, frozen-diff, or clean-context requests.
 ---
 
 # AI Review
@@ -78,10 +78,12 @@ stays the right default for lite and ordinary diffs.
   will. You are the only one who writes to the project.
 - **Judge** = a headless CLI of a **different model**. Detect which host is
   running this skill: if you are Claude, the default judge is **`codex`**; if you
-  are Codex, the default judge is **`claude`**. Offer the other available CLI as
-  a same-family fallback, and disclose that its model diversity is weaker. The
+  are Codex, the default judge is **`claude`**; if you are opencode, the default
+  judge is **`codex`** (or `claude`). Offer another available CLI as a
+  same-family fallback, and disclose that its model diversity is weaker. The
   judge is **read-only** (`codex` by OS sandbox; `claude` with editing tools
-  disabled) and reviews the real working tree.
+  disabled; `opencode` as its built-in read-only `plan` agent) and reviews the
+  real working tree.
 
 ## Invariants — do not break these
 
@@ -232,28 +234,32 @@ Tell the user what is happening between phases — a judge round takes minutes.
    commit. Confirm it in one sentence. If the chosen scope is *empty* (no diff),
    say so and stop.
 2. **Pick the judge.** Choose the other model family by default: `codex` when
-   this skill is running in Claude Code, or `claude` when it is running in Codex.
-   If that CLI is unavailable, offer a fresh session of the host CLI and disclose
-   the weaker model diversity. The judge must be a different *session* than yours
+   this skill is running in Claude Code, `claude` when it is running in Codex,
+   or `codex` (or `claude`) when it is running in opencode. If that CLI is
+   unavailable, offer a fresh session of the host CLI and disclose the weaker
+   model diversity. The judge must be a different *session* than yours
    regardless; prefer a different *model*.
    **Judge model.** The `judge.model` field selects its model; `null` (the
    default) means that CLI's own default — whatever the user has configured, with
    no override. If the user names a model in their request ("review with codex on
    gpt-5-codex", "judge with haiku"), set `judge.model` to that string verbatim —
-   the runner forwards it as `claude --model <m>` / `codex -m <m>`. Use the CLI's
-   own model names/aliases (claude: `opus`/`sonnet`/`haiku` or a full id like
-   `claude-haiku-4-5-20251001`; codex: a model name like `gpt-5-codex`). Leave
-   `model: null` to use the default.
+   the runner forwards it as `claude --model <m>` / `codex -m <m>` /
+   `opencode -m <m>`. Use the CLI's own model names/aliases (claude:
+   `opus`/`sonnet`/`haiku` or a full id like `claude-haiku-4-5-20251001`; codex:
+   a model name like `gpt-5-codex`; opencode: a `provider/model` pair like
+   `anthropic/claude-haiku-4-5`). Leave `model: null` to use the default.
    **Judge effort.** The `judge.effort` field selects the judge's reasoning-effort
    level; `null` (the default) means the CLI's own default. If the user wants the
    judge to think harder or cheaper ("review with high effort", "quick low-effort
    pass"), set `judge.effort` — the runner forwards it as `claude --effort <e>` /
-   `codex -c model_reasoning_effort=<e>`. Levels are per-CLI (claude:
-   `low|medium|high|xhigh|max`; codex: `minimal|low|medium|high`). **Do not set
-   `effort` unless the user explicitly asked** — when unset the judge runs at the
-   CLI's own default, usually the best-balanced choice (e.g. `codex` at its
-   default `medium` tends to give the best results; lowering it can weaken the
-   review). Leave `effort: null` otherwise.
+   `codex -c model_reasoning_effort=<e>` / `opencode --variant <e>`. Levels are
+   per-CLI (claude: `low|medium|high|xhigh|max`; codex:
+   `minimal|low|medium|high`; opencode: a provider-specific `--variant` level
+   such as `minimal|low|medium|high|max`). **Do not set `effort` unless the user
+   explicitly asked** — when unset the judge runs at the CLI's own default,
+   usually the best-balanced choice (e.g. `codex` at its default `medium` tends
+   to give the best results; lowering it can weaken the review). Leave
+   `effort: null` otherwise.
 3. **Confirm dimensions and threshold** only if the user wants to deviate from the
    defaults above.
 4. **Preflight the judge CLI:**
@@ -262,9 +268,9 @@ Tell the user what is happening between phases — a judge round takes minutes.
    ```
    (The runner is shared with the `ai-brainstorm` skill in this plugin.) If the
    judge CLI is missing or unauthenticated, stop and tell the user how to fix it
-   (`codex` needs `codex login`; `claude` needs a normal login). Use
-   `--no-probe-claude` if the judge is `codex` and you want to skip the tiny paid
-   Claude probe.
+   (`codex` needs `codex login`; `claude` needs a normal login; `opencode` needs
+   `opencode auth login` or provider API keys). Use `--no-probe-claude` if the
+   judge is not `claude` and you want to skip the tiny paid Claude probe.
 5. **Create the review.** Invent a short kebab-case `slug`. Create
    `reviews/<slug>/` with `rounds/` and `.raw/` subdirs. Write `scope.md` (the
    exact change description handed to the judge), `state.json`, an empty
@@ -287,8 +293,9 @@ Tell the user what is happening between phases — a judge round takes minutes.
 }
 ```
 
-This example assumes Claude Code is the respondent. When Codex is the
-respondent, set both `judge.name` and `judge.cli` to `"claude"`.
+This example assumes Claude Code is the respondent. When Codex or opencode is
+the respondent, set the judge to a different family: `judge.name`/`judge.cli` =
+`"claude"` (e.g. from Codex) or `"codex"`/`"claude"` (from opencode).
 
 `findings.json` starts as:
 ```json
@@ -420,7 +427,8 @@ structured JSON. The judge is just a single agent in the config.
   diff-only mode keeps it `null` always.
 - `model`: `null` uses the CLI's default model.
 - `effort`: `null` uses the CLI's default reasoning effort; else a per-CLI level
-  (claude: `low|medium|high|xhigh|max`; codex: `minimal|low|medium|high`).
+  (claude: `low|medium|high|xhigh|max`; codex: `minimal|low|medium|high`;
+  opencode: a provider-specific `--variant` level).
 
 **Run it:**
 ```bash
@@ -429,9 +437,9 @@ python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --config /abs/.raw/rou
 
 **Result** (stdout JSON): same shape as `ai-brainstorm` — use `verdict` for the
 judge's findings, carry `session_id` into the next round, log `duration_seconds`,
-`cost_usd` (claude) / `tokens` (codex). Always inspect `git_guard.mutated_tree`.
-If `ok` is false, read `error`, `attempts`, and the `.raw/round-N-judge.attemptK.*.log`
-files to diagnose.
+`cost_usd` (claude, opencode) / `tokens` (codex). Always inspect
+`git_guard.mutated_tree`. If `ok` is false, read `error`, `attempts`, and the
+`.raw/round-N-judge.attemptK.*.log` files to diagnose.
 
 Note: the shared runner only schema-validates the `ai-brainstorm` ledgers, not
 the findings ledger — so you parse the judge's findings block yourself. If the
@@ -508,11 +516,13 @@ paperwork removed.
 
 - **Use a cheap/fast judge model.** Set `model` in the config to a small model:
   for a `claude` judge, `"model": "claude-haiku-4-5-20251001"`; for `codex`, pass
-  a faster model via `model`. When `codex` is selected, its default model
-  (`model: null`) is fine too — it reports no dollar cost, just tokens. Leave `effort` unset (the CLI default,
-  e.g. codex `medium`, reviews best); only lower it if the user explicitly wants
-  the cheapest possible pass and accepts a weaker review.
-- **Skip the paid claude probe only for a `codex` judge:**
+  a faster model via `model`; for an `opencode` judge, a small `provider/model`
+  pair (e.g. `anthropic/claude-haiku-4-5`). When `codex` is selected, its
+  default model (`model: null`) is fine too — it reports no dollar cost, just
+  tokens. Leave `effort` unset (the CLI default, e.g. codex `medium`, reviews
+  best); only lower it if the user explicitly wants the cheapest possible pass
+  and accepts a weaker review.
+- **Skip the paid claude probe only for a non-`claude` judge:**
   `run_round.py --check --no-probe-claude`. Keep the normal probe when `claude`
   is the judge, or skip preflight if a judge round already ran this session.
 - **Keep the prompt minimal** — the lite templates in `references/review-prompts.md`
@@ -528,8 +538,9 @@ paperwork removed.
    delete.)
 1. **Confirm in one line** what is under review (uncommitted changes) and the
    judge. Use the other model family by default (`codex` from Claude Code,
-   `claude` from Codex); if it is unavailable, offer a fresh same-family judge
-   and disclose the weaker diversity.
+   `claude` from Codex, `codex` or `claude` from opencode); if it is
+   unavailable, offer a fresh same-family judge and disclose the weaker
+   diversity.
    If `git diff HEAD` is empty *and* there are no untracked files, say so and stop.
 2. **Read your own diff** (`git diff HEAD`, `git status`) — briefly; you still need
    enough understanding to fix or rebut.
@@ -596,8 +607,9 @@ prompt is the *Judge diff-only* template in `references/review-prompts.md`.
 - **No changes to review.** If the scope's diff is empty (`git diff HEAD` + untracked
   for uncommitted; `git diff <base>...HEAD` for a branch), there is nothing to
   review — say so and stop. For a branch, an empty diff usually means a wrong base.
-- **Judge CLI unavailable.** If `codex` is missing/unauthenticated, offer a fresh
-  `claude` judge instead (same family, weaker check) and note the tradeoff.
+- **Judge CLI unavailable.** If the default judge CLI is missing/unauthenticated,
+  offer a fresh judge of another installed CLI instead (same family if needed,
+  weaker check) and note the tradeoff.
 - **The judge mutates the tree.** It must not. If `git_guard.mutated_tree` is true,
   stop and report — the read-only guarantee was violated.
 - **The judge rubber-stamps.** A round-1 "looks fine, CLEAN" with no findings on a
