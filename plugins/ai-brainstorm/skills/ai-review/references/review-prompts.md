@@ -3,11 +3,19 @@
 The respondent (you, running the skill) fills these in, writes each to a prompt
 file, and passes the file to `run_round.py`. The judge runs **headless and
 non-interactive** — it cannot ask a question mid-run, so it routes anything it
-needs through a dedicated section.
+needs through the `questions` field.
+
+**Structured output.** Every template except lite returns ONE JSON object that
+matches `references/findings.schema.json`. Pass that file as the agent's
+`output_schema` in the round config: the runner hands it to the CLI
+(`claude --json-schema` / `codex --output-schema`, both enforced by the CLI;
+appended to the prompt for opencode), validates the answer, retries once in the
+same session on a mismatch, and returns the parsed object as `structured`. You
+read `structured` — never parse prose.
 
 Write every prompt in **English**. All communication between you and the judge —
-the prompts you write and the findings, ledgers, and `## QUESTIONS FOR USER` the
-judge returns — is in English, no matter what language the user speaks. Only your
+the prompts you write and the findings, ledgers, and `questions` the judge
+returns — is in English, no matter what language the user speaks. Only your
 *direct* interaction with the user follows the user's language: relay the judge's
 questions in the user's language and write the user-facing deliverable in the
 user's language. You translate at that boundary. Placeholders look like
@@ -45,19 +53,49 @@ Ground rules — they matter:
   pre-existing issues you happen to notice (mark the latter `pre_existing: true`);
   pre-existing issues do not block.
 - You run non-interactively. If you need a decision or fact only the user has, put
-  it under `## QUESTIONS FOR USER`; the respondent will get an answer.
+  it in `questions`; the respondent will get an answer.
 - Use the project's available skills, tools, and MCP servers as needed.
 - Write your entire response in English. This is an inter-agent exchange
   conducted in English; the respondent translates for the user where needed.
+
+Stance — try to break confidence in the change, not to validate it:
+- Default to skepticism. Assume it can fail in subtle, costly, or user-visible
+  ways until the code says otherwise. Give no credit for intent, partial fixes,
+  or likely follow-up work; code that only works on the happy path has a real
+  weakness.
+- Actively try to disprove it: look for violated invariants and missing guards;
+  trace how bad input, retries, concurrent actions, and partially completed
+  operations move through the code.
+- Prioritize the expensive, hard-to-detect failures (where they apply):
+  auth, permissions, trust boundaries; data loss, corruption, duplication,
+  irreversible state changes; rollback safety, retries, partial failure,
+  idempotency; races, ordering assumptions, stale state, re-entrancy;
+  empty-state, null, timeout, degraded-dependency behavior; version skew,
+  schema drift, migration and compatibility hazards; observability gaps that
+  would hide a failure or make recovery harder.
+- Stay grounded: never invent files, lines, code paths, or runtime behavior.
+  If a finding rests on an inference, say so in its `evidence` and keep its
+  `confidence` (0-1) honest.
+- Calibrate: one strong finding beats several weak ones — do not pad. If the
+  change is safe, say so and return no findings.
+- Before answering, check each finding: tied to a concrete location, plausible
+  under a real failure scenario, actionable for the engineer fixing it.
 ```
+
+### `{ADVERSARIAL_BLOCK}`
+
+The "Stance" bullets at the end of the shared rules block above, verbatim. The
+specialist and diff-only templates have their own ground rules and include it
+through this placeholder.
 
 ### Compact resumed rules block (rounds ≥ 2)
 
 ```
 READ-ONLY: do not modify, create, or delete files. Re-run `git diff HEAD` /
 `git status` to see the CURRENT tree. Do not read `reviews/` or `brainstorms/`.
-Cite file:line with checkable evidence. Do not inflate severity; no new nits on
-unchanged code. Respond in English.
+Cite file:line with checkable evidence. Stay adversarial and grounded; do not
+inflate severity; no new nits on unchanged code. Respond in English. Answer with
+ONE JSON object in the same findings schema as before.
 ```
 
 ---
@@ -70,6 +108,8 @@ unchanged code. Respond in English.
 # What to review
 
 {SCOPE}
+
+{USER_FOCUS}
 
 # Review dimensions
 
@@ -103,49 +143,31 @@ Also in scope for this review:
 
 # Your task
 
-Review the current uncommitted change against the dimensions above. Find the real
-problems THIS change introduces. For each, give file:line and checkable evidence.
-Acknowledge what is solid — a review that only attacks is as useless as one that
-only nods, but do not manufacture issues to look thorough.
+Review the change against the dimensions above. Find the real problems THIS
+change introduces. For each, give file:line and checkable evidence. Do not
+manufacture issues to look thorough.
 
-Structure your answer:
+# Output
 
-## Summary
-2-4 sentences: overall health of the change and the headline issues.
-
-## Findings
-One concise line per finding (id, severity, file:line, the problem). The JSON
-ledger below is the source of truth — do not duplicate long prose here.
-
-## Findings ledger
-Include exactly one fenced JSON block:
-
-```json
-{
-  "findings": [
-    {
-      "id": "F1",
-      "severity": "blocker|important|nit",
-      "dimension": "correctness|edge-cases|security|conventions|simplicity|tests|architecture|performance|prod-readiness|docs",
-      "file": "path/to/file",
-      "line": "42 or 40-48",
-      "claim": "What is wrong, specifically.",
-      "evidence": "Why it is a problem — concrete and checkable.",
-      "fix_suggestion": "What to do about it.",
-      "pre_existing": false,
-      "status": "open"
-    }
-  ],
-  "verdict": "CHANGES_REQUESTED|CLEAN"
-}
+Your final answer is ONE JSON object and nothing else (no prose, no fences). The
+runner enforces this findings schema; fields:
+- `summary` — 2-4 sentences: a terse ship/no-ship assessment and the headline
+  issues, not a neutral recap. Acknowledge what is solid only in passing.
+- `findings` — one object per finding: `id` (F1, F2, …), `severity`,
+  `dimension` (correctness|edge-cases|security|conventions|simplicity|tests|
+  architecture|performance|prod-readiness|docs), `file`, `line` ("42" or
+  "40-48"), `claim` (what is wrong), `evidence` (concrete and checkable),
+  `fix_suggestion`, `confidence` (0-1), `pre_existing` (true for issues in code this change did not touch — they do not block),
+  `status` ("open").
+- `verdict` — "CLEAN" only if no blocker or important finding is open;
+  otherwise "CHANGES_REQUESTED".
+- `questions` — decisions or facts only the user has that block a finding;
+  `[]` if none.
 ```
 
-`verdict: "CLEAN"` only if you found no blocker or important finding. Otherwise
-`CHANGES_REQUESTED`.
-
-## QUESTIONS FOR USER
-Only if a decision or fact only the user has blocks a finding. Omit otherwise.
-```
+`{USER_FOCUS}` — if the user named a focus ("focus on the retry logic", "check
+auth"), write: `User focus: <focus, in English>. Weight it heavily, but still
+report any other material issue you can defend.` Otherwise leave it empty.
 
 ---
 
@@ -159,7 +181,7 @@ raised. Keep it short — do not re-explain the rules or re-list dimensions.
 
 # Re-review
 
-I have addressed your findings. Re-run the scope's diff ({DIFF_CMD}) and
+I have addressed your findings. Re-run the scope's diff (`{DIFF_CMD}`) and
 `git status` to see the CURRENT change — my fixes are there as working-tree edits
 or new commits — then update your ledger.
 
@@ -179,13 +201,9 @@ add nits on code that did not change.
 
 {USER_ANSWERS_SECTION}
 
-Re-emit the full findings ledger (one fenced JSON block, same schema as before,
-every finding with its current `status`), plus:
-
-## DECISION
-Exactly one of:
-  CHANGES_REQUESTED — followed by one line naming the open blocker/important findings.
-  CLEAN — followed by one line: no blocker or important finding remains.
+Answer with the full findings object again (same schema as round 1): every
+finding you have raised, each with its current `status`; `verdict` CLEAN only if
+no blocker/important finding is still `open`; `summary` names what remains.
 ```
 
 ---
@@ -228,6 +246,14 @@ Lead your attention with correctness, but cover the rest:
 10. Documentation / comments — completeness; comments left stale by the change.
 Adapt these to what the project actually is; do not force an irrelevant
 dimension. Do not bury the review in style nits.
+
+{USER_FOCUS}
+
+Be adversarial: try to break confidence in the change, not validate it. Trace
+bad input, retries, concurrency, and partial failure; watch trust boundaries,
+data loss, rollback/idempotency, races, empty/null/timeout paths, and
+compatibility breaks. Never invent code paths; mark inferences as such. One
+strong finding beats several weak ones.
 
 Severity: `blocker` (breaks prod / security hole), `important` (a real bug or
 missing case worth fixing), `nit` (style/preference — list at most ~3, never
@@ -314,8 +340,10 @@ Ground rules — they matter:
 - Do NOT read anything under `reviews/` or `brainstorms/` — those hold the
   orchestration records and would bias you. Stay inside the project directory.
 - You run non-interactively. If a finding hinges on a decision or fact only the
-  user has, put it under `## QUESTIONS FOR USER`.
+  user has, put it in `questions`.
 - Write your entire response in English (this is an inter-agent exchange).
+
+{ADVERSARIAL_BLOCK}
 
 # Your specialty
 
@@ -330,44 +358,28 @@ Ground rules — they matter:
 # Your task
 
 Audit the codebase (within your area, if one is assigned) for problems in your
-specialty only. For each, give file:line and checkable evidence. Acknowledge what
-is solid in your area; do not manufacture issues to look thorough.
+specialty only. For each, give file:line and checkable evidence. Do not
+manufacture issues to look thorough.
 
-## Summary
-2-4 sentences: the state of the code in your specialty and the headline issues.
+{USER_FOCUS}
 
-## Findings
-One concise line per finding (id, severity, file:line, the problem). Prefix every
-id with {ID_PREFIX} (e.g. {ID_PREFIX}1, {ID_PREFIX}2) so it never collides with
-another specialist's findings.
+# Output
 
-## Findings ledger
-Include exactly one fenced JSON block:
-
-```json
-{
-  "findings": [
-    {
-      "id": "{ID_PREFIX}1",
-      "severity": "blocker|important|nit",
-      "dimension": "correctness|edge-cases|security|conventions|simplicity|tests|architecture|performance|prod-readiness|docs",
-      "file": "path/to/file",
-      "line": "42 or 40-48",
-      "claim": "What is wrong, specifically.",
-      "evidence": "Why it is a problem — concrete and checkable.",
-      "fix_suggestion": "What to do about it.",
-      "status": "open"
-    }
-  ],
-  "verdict": "CHANGES_REQUESTED|CLEAN"
-}
-```
-
-`verdict: "CLEAN"` only if you found no blocker or important finding in your
-specialty. Otherwise `CHANGES_REQUESTED`.
-
-## QUESTIONS FOR USER
-Only if a decision or fact only the user has blocks a finding. Omit otherwise.
+Your final answer is ONE JSON object and nothing else (no prose, no fences). The
+runner enforces this findings schema; fields:
+- `summary` — 2-4 sentences: a terse ship/no-ship assessment and the headline
+  issues, not a neutral recap. Acknowledge what is solid only in passing.
+- `findings` — one object per finding: `id` (prefix every id with {ID_PREFIX}: {ID_PREFIX}1, {ID_PREFIX}2, … so it never collides with another specialist), `severity`,
+  `dimension` (correctness|edge-cases|security|conventions|simplicity|tests|
+  architecture|performance|prod-readiness|docs), `file`, `line` ("42" or
+  "40-48"), `claim` (what is wrong), `evidence` (concrete and checkable),
+  `fix_suggestion`, `confidence` (0-1), `pre_existing` (always false — nothing is pre-existing in a whole-codebase audit),
+  `status` ("open").
+- `verdict` — "CLEAN" only if no blocker or important finding is open;
+  otherwise "CHANGES_REQUESTED".
+- `questions` — decisions or facts only the user has that block a finding;
+  `[]` if none.
+`verdict` is about your specialty only.
 ```
 
 ---
@@ -405,13 +417,9 @@ nits capped (~5).
 
 {USER_ANSWERS_SECTION}
 
-Re-emit your full findings ledger (one fenced JSON block, same schema as before,
-every finding with its current `status`), then:
-
-## DECISION
-Exactly one of:
-  CHANGES_REQUESTED — followed by one line naming the open blocker/important ids.
-  CLEAN — followed by one line: no blocker or important finding remains in your specialty.
+Answer with your full findings object again (same schema): every finding, each
+with its current `status`; `verdict` CLEAN only if no blocker/important finding
+in your specialty is still `open`.
 ```
 
 ---
@@ -424,7 +432,8 @@ For **dual diff-only mode** (see SKILL.md → "Dual diff-only mode" and
 never resumed, so there is no re-review template; each round is a cold review of
 the current frozen diff (`{DIFF}` = the saved output of `scope.diff_cmd`).
 **Never add** a scope summary, change description, author reasoning, rebuttals,
-or prior-round findings — the clean context is the point of the mode.
+prior-round findings, or `{USER_FOCUS}` — the clean context is the point of the
+mode.
 
 ```
 You are a code-review JUDGE in a clean-context, diff-only review. You know
@@ -454,8 +463,10 @@ Ground rules — they matter:
 - Do NOT inflate severity. The changed lines are the subject; mark issues in
   untouched code `pre_existing: true` — they do not block.
 - You run non-interactively. If a finding hinges on a decision or fact only the
-  user has, put it under `## QUESTIONS FOR USER`.
+  user has, put it in `questions`.
 - Write your entire response in English.
+
+{ADVERSARIAL_BLOCK}
 
 # Severity
 
@@ -473,43 +484,24 @@ Ground rules — they matter:
 # Your task
 
 Review the diff above. For each problem, give file:line and checkable evidence.
-Acknowledge what is solid; do not manufacture issues to look thorough.
+Do not manufacture issues to look thorough.
 
-## Summary
-2-4 sentences: overall health of the change and the headline issues.
+# Output
 
-## Findings
-One concise line per finding (id, severity, file:line, the problem). Prefix
-every id with {ID_PREFIX} (e.g. {ID_PREFIX}1, {ID_PREFIX}2).
-
-## Findings ledger
-Include exactly one fenced JSON block:
-
-```json
-{
-  "findings": [
-    {
-      "id": "{ID_PREFIX}1",
-      "severity": "blocker|important|nit",
-      "dimension": "correctness|edge-cases|security|conventions|simplicity|tests|architecture|performance|prod-readiness|docs",
-      "file": "path/to/file",
-      "line": "42 or 40-48",
-      "claim": "What is wrong, specifically.",
-      "evidence": "Why it is a problem — concrete and checkable.",
-      "fix_suggestion": "What to do about it.",
-      "pre_existing": false,
-      "status": "open"
-    }
-  ],
-  "verdict": "CHANGES_REQUESTED|CLEAN"
-}
-```
-
-`verdict: "CLEAN"` only if you found no blocker or important finding. Otherwise
-`CHANGES_REQUESTED`.
-
-## QUESTIONS FOR USER
-Only if a decision or fact only the user has blocks a finding. Omit otherwise.
+Your final answer is ONE JSON object and nothing else (no prose, no fences). The
+runner enforces this findings schema; fields:
+- `summary` — 2-4 sentences: a terse ship/no-ship assessment and the headline
+  issues, not a neutral recap. Acknowledge what is solid only in passing.
+- `findings` — one object per finding: `id` (prefix every id with {ID_PREFIX}: {ID_PREFIX}1, {ID_PREFIX}2, …), `severity`,
+  `dimension` (correctness|edge-cases|security|conventions|simplicity|tests|
+  architecture|performance|prod-readiness|docs), `file`, `line` ("42" or
+  "40-48"), `claim` (what is wrong), `evidence` (concrete and checkable),
+  `fix_suggestion`, `confidence` (0-1), `pre_existing` (true for issues in untouched code — they do not block),
+  `status` ("open").
+- `verdict` — "CLEAN" only if no blocker or important finding is open;
+  otherwise "CHANGES_REQUESTED".
+- `questions` — decisions or facts only the user has that block a finding;
+  `[]` if none.
 ```
 
 (In the actual prompt file, write the `{DIFF}` block as a normal ```diff fence —
@@ -616,8 +608,9 @@ For the *Judge specialist* templates (full-codebase mode):
   `git diff main...HEAD`) — the same command every round. **The one exception is
   dual diff-only mode**, where pasting the frozen diff verbatim *is* the design:
   both reviewers must judge the identical artifact in a clean context.
-- **Parse the ledger, not the prose.** Convergence is "no open blocker/important
-  finding", read from the JSON block. The `## DECISION` line is a human summary.
+- **Read `structured`, not the prose.** Convergence is "no open
+  blocker/important finding", read from the runner's parsed `structured`
+  object (schema-validated). `verdict` is its one-word summary.
 - **A thin rubber-stamp is not a review.** If round 1 comes back `CLEAN` with no
   findings on a non-trivial change, run another judge round demanding genuine,
   evidence-cited scrutiny.
@@ -626,4 +619,3 @@ For the *Judge specialist* templates (full-codebase mode):
   the rebuttal for the finding to close — that is the anti-capitulation control.
 - **Fall back to a fuller prompt on doubt.** If the judge seems to have lost the
   rules or its prior findings, re-send the round-1 template's rules and dimensions.
-```

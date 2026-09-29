@@ -3,7 +3,8 @@
 
 Standard library only (unittest). Focus: the symmetric_deliberation composite
 ledger added alongside the existing objection/response ledgers, plus a
-regression check that the original adversarial-review ledgers still validate.
+regression check that the original adversarial-review ledgers still validate,
+and the ai-review output_schema / read-only codex judge path.
 
 Run:  python3 test_run_round.py
 """
@@ -245,6 +246,62 @@ class OpencodeStreamParsing(unittest.TestCase):
         verdict, sid, tokens, cost = rr._parse_opencode_stream(
             "some warning line\nnot json\n")
         self.assertEqual((verdict, sid, tokens, cost), ("", None, None, None))
+
+
+class OutputSchema(unittest.TestCase):
+    SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "..", "..", "ai-review", "references",
+                               "findings.schema.json")
+
+    def setUp(self):
+        with open(self.SCHEMA_PATH, encoding="utf-8") as fh:
+            self.schema = json.load(fh)
+        self.ok = {"summary": "Ship.", "verdict": "CLEAN", "questions": [],
+                   "findings": [{"id": "F1", "severity": "nit",
+                                 "dimension": "docs", "file": "a.py",
+                                 "line": "3", "claim": "c", "evidence": "e",
+                                 "fix_suggestion": "f", "confidence": 0.5,
+                                 "pre_existing": False, "status": "open"}]}
+
+    def test_bare_json_passes(self):
+        obj, err = rr._parse_structured(json.dumps(self.ok), self.schema)
+        self.assertIsNone(err)
+        self.assertEqual(obj["verdict"], "CLEAN")
+
+    def test_fenced_fallback_passes(self):
+        obj, err = rr._parse_structured(_fenced(self.ok), self.schema)
+        self.assertIsNone(err)
+
+    def test_bad_enum_confidence_and_missing_key_fail(self):
+        for mutate in (lambda o: o.update(verdict="LGTM"),
+                       lambda o: o["findings"][0].update(confidence=1.5),
+                       lambda o: o["findings"][0].pop("file"),
+                       lambda o: o.update(extra=1)):
+            bad = json.loads(json.dumps(self.ok))
+            mutate(bad)
+            obj, err = rr._parse_structured(json.dumps(bad), self.schema)
+            self.assertIsNone(obj)
+            self.assertIsNotNone(err)
+
+    def test_prose_fails(self):
+        self.assertEqual(rr._parse_structured("looks fine", self.schema),
+                         (None, "answer is not JSON"))
+
+    def test_codex_read_only_and_schema_flags(self):
+        seen = {}
+        orig = rr._run
+        rr._run = lambda cmd, *a: (seen.setdefault("cmd", cmd), (0, "", "", 0.0, False))[1]
+        try:
+            rr.run_codex({"name": "j", "cli": "codex", "read_only": True,
+                          "session_id": "t1", "output_schema": "/s.json"},
+                         "/p", "x", 10, "/nonexistent/last.txt")
+        finally:
+            rr._run = orig
+        cmd = seen["cmd"]
+        self.assertEqual(cmd[:4], ["codex", "exec", "resume", "t1"])
+        self.assertIn('sandbox_mode="read-only"', cmd)
+        self.assertIn('approval_policy="never"', cmd)
+        self.assertEqual(cmd[cmd.index("--output-schema") + 1], "/s.json")
 
 
 if __name__ == "__main__":

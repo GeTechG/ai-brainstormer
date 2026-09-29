@@ -1,6 +1,6 @@
 {
   "name": "ai-brainstorm",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "description": "Multi-agent cross-model brainstorming and adversarial code review for Claude Code, Codex, and opencode.",
   "author": {
     "name": "sergey",

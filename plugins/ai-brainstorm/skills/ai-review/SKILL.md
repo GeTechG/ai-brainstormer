@@ -12,7 +12,9 @@ description: >-
   independent reviewers for critical schemas, migrations, APIs, wire formats,
   vendored patches, or security-sensitive changes. Trigger lite mode for
   quick/lightweight review, full-codebase mode for whole-project audits, and
-  dual mode for two-reviewer, frozen-diff, or clean-context requests.
+  dual mode for two-reviewer, frozen-diff, or clean-context requests. Also
+  toggles an opt-in stop-review gate (a judge reviews every turn that changed
+  code before Claude may stop) on requests like "turn on the review gate".
 ---
 
 # AI Review
@@ -81,9 +83,10 @@ stays the right default for lite and ordinary diffs.
   are Codex, the default judge is **`claude`**; if you are opencode, the default
   judge is **`codex`** (or `claude`). Offer another available CLI as a
   same-family fallback, and disclose that its model diversity is weaker. The
-  judge is **read-only** (`codex` by OS sandbox; `claude` with editing tools
-  disabled; `opencode` as its built-in read-only `plan` agent) and reviews the
-  real working tree.
+  judge is **read-only** (`codex` by its OS sandbox, forced to `read-only` by the
+  agent's `read_only: true` whatever `~/.codex/config.toml` says; `claude` with
+  editing tools disabled; `opencode` as its built-in read-only `plan` agent) and
+  reviews the real working tree.
 
 ## Invariants — do not break these
 
@@ -261,7 +264,10 @@ Tell the user what is happening between phases — a judge round takes minutes.
    to give the best results; lowering it can weaken the review). Leave
    `effort: null` otherwise.
 3. **Confirm dimensions and threshold** only if the user wants to deviate from the
-   defaults above.
+   defaults above. If the user named a **focus** ("focus on the retry logic",
+   "check auth"), record it in `state.json` (`focus`) — it fills `{USER_FOCUS}`
+   in the round-1 prompt (the judge weighs it heavily but still reports other
+   material issues). Dual diff-only mode ignores it (clean context).
 4. **Preflight the judge CLI:**
    ```bash
    python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --check
@@ -287,6 +293,7 @@ Tell the user what is happening between phases — a judge round takes minutes.
   "round": 1,
   "max_rounds": 4,
   "stop_threshold": "important",
+  "focus": null,
   "dimensions": ["correctness","edge-cases","security","conventions","simplicity",
                  "tests","architecture","performance","prod-readiness","docs"],
   "judge": {"name": "codex", "cli": "codex", "model": null, "effort": null, "session_id": null}
@@ -314,7 +321,7 @@ instead of blindly "fixing" it.
 
 1. Build the judge prompt from `references/review-prompts.md`:
    - **Round 1:** the *Judge round 1* template — full scope, dimensions, severity
-     rules, and the findings-ledger schema.
+     rules, the adversarial stance, and the JSON output contract.
    - **Round ≥ 2:** the *Judge re-review* template — short. "You reviewed this
      change before; I have addressed your findings. Re-run the scope's diff and
      re-review the **current** change; update the ledger: mark what is now
@@ -323,10 +330,10 @@ instead of blindly "fixing" it.
    Write the prompt to `.raw/round-N-judge.prompt.md`.
 2. Write the round config (see "Calling run_round.py"): **one agent** (the judge),
    `session_id: null` for round 1, the saved id thereafter. Run it.
-3. Persist: write the judge's verdict verbatim to `rounds/round-N.judge.md`
+3. Persist: write the judge's answer (`structured`, pretty-printed) to `rounds/round-N.judge.md`
    (header: round, duration, cost/tokens); save the returned `session_id` into
    `state.json`; append to `review.md`.
-4. **Update `findings.json`.** Merge the judge's emitted ledger by `id`,
+4. **Update `findings.json`.** Merge the runner's `structured.findings` by `id`,
    preserving history. A finding the judge confirms is resolved gets
    `status: "resolved"` with `resolved_by` naming the concrete change. A finding
    the judge accepts your rebuttal on gets `status: "rebutted"`. New issues get
@@ -411,7 +418,8 @@ structured JSON. The judge is just a single agent in the config.
   "round": 1,
   "agents": [
     {"name": "codex", "cli": "codex", "model": null, "effort": null,
-     "session_id": null,
+     "session_id": null, "read_only": true,
+     "output_schema": "<skill-dir>/references/findings.schema.json",
      "prompt_file": "/abs/.raw/round-1-judge.prompt.md"}
   ]
 }
@@ -425,6 +433,16 @@ structured JSON. The judge is just a single agent in the config.
 - `session_id`: `null` for round 1 (fresh session); the id returned by the
   previous round for every re-review (resumes the judge's session). Dual
   diff-only mode keeps it `null` always.
+- `read_only`: **always `true` for every judge, in every mode** (lite included).
+  For `codex` it forces `sandbox_mode="read-only"` + `approval_policy="never"`,
+  overriding a global `workspace-write`/`danger-full-access`; without it a codex
+  judge inherits the user's config and *can* write. `git_guard` stays as the
+  after-the-fact backstop.
+- `output_schema`: the absolute path of `references/findings.schema.json` for
+  every judge **except lite** (lite stays prose to save tokens). The CLI
+  enforces it (`claude --json-schema`, `codex --output-schema`; opencode by
+  prompt), the runner validates, retries once in the same session on mismatch,
+  and returns the parsed object as `structured`.
 - `model`: `null` uses the CLI's default model.
 - `effort`: `null` uses the CLI's default reasoning effort; else a per-CLI level
   (claude: `low|medium|high|xhigh|max`; codex: `minimal|low|medium|high`;
@@ -435,23 +453,24 @@ structured JSON. The judge is just a single agent in the config.
 python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --config /abs/.raw/round-N.config.json
 ```
 
-**Result** (stdout JSON): same shape as `ai-brainstorm` — use `verdict` for the
-judge's findings, carry `session_id` into the next round, log `duration_seconds`,
+**Result** (stdout JSON): same shape as `ai-brainstorm`, plus `structured` — the
+schema-validated findings object (lite: read the prose `verdict` instead), carry `session_id` into the next round, log `duration_seconds`,
 `cost_usd` (claude, opencode) / `tokens` (codex). Always inspect
 `git_guard.mutated_tree`. If `ok` is false, read `error`, `attempts`, and the
 `.raw/round-N-judge.attemptK.*.log` files to diagnose.
 
-Note: the shared runner only schema-validates the `ai-brainstorm` ledgers, not
-the findings ledger — so you parse the judge's findings block yourself. If the
-judge emits a malformed or missing ledger, re-prompt it (its resumed session) to
-re-emit just the fenced JSON block in the required shape before you proceed.
+Note: you never parse the judge's prose. If `ok` is false with `error`
+"answer does not match output_schema", the runner's own in-session retry also
+failed — re-run the round once; if it fails again, stop and report.
 
 ## Findings ledger schema
 
-The judge emits exactly one fenced JSON block per round:
+`references/findings.schema.json` is the contract; the judge answers with one
+object (enforced by the CLI, returned by the runner as `structured`):
 
 ```json
 {
+  "summary": "Terse ship/no-ship assessment and the headline issues.",
   "findings": [
     {
       "id": "F1",
@@ -460,18 +479,25 @@ The judge emits exactly one fenced JSON block per round:
       "file": "src/auth.ts",
       "line": "42 or 40-48",
       "claim": "What is wrong, specifically.",
-      "evidence": "Why it is a problem — concrete, checkable.",
+      "evidence": "Why it is a problem — concrete, checkable; inferences marked.",
       "fix_suggestion": "What to do about it.",
+      "confidence": 0.8,
       "pre_existing": false,
       "status": "open|resolved|rebutted|acknowledged"
     }
   ],
-  "verdict": "CHANGES_REQUESTED|CLEAN"
+  "verdict": "CHANGES_REQUESTED|CLEAN",
+  "questions": ["Decision only the user can make, if any."]
 }
 ```
 
-You add, per finding, your response when you act on it:
+You add, per finding in `findings.json`, your response when you act on it:
 `"response": {"action": "fixed|rebutted|deferred", "evidence": "...", "note": "..."}`.
+
+`confidence` orders your work (fix high-confidence findings first) and flags
+what to double-check: a low-confidence blocker still gets investigated, but it is
+the first candidate for an evidence-based rebuttal. Relay non-empty `questions`
+to the user.
 
 `verdict: "CLEAN"` from the judge with no open blocker/important finding is the
 stop signal — but verify the latest round actually engaged the change; a thin
@@ -565,8 +591,9 @@ paperwork removed.
    log dir — `rm -rf reviews/.lite` — so nothing is left behind before the commit.
 
 The config and `run_round.py` call are identical to the full flow (one judge
-agent, resume by `session_id`), just with the lite prompt, the shared
-`reviews/.lite/.raw` dir, and `max_rounds = 2`.
+agent with `read_only: true`, resume by `session_id`), just with the lite
+prompt, **no `output_schema`**, the shared `reviews/.lite/.raw` dir, and
+`max_rounds = 2`.
 
 ## Full-codebase mode (audit the whole project, not a diff)
 
@@ -601,6 +628,32 @@ the diff — actionable on a critical surface even when the code is right.
 agreement/divergence handling, and the no-resume rebuttal semantics live in
 `references/dual-diff-mode.md` — read it before running this mode.** The judge
 prompt is the *Judge diff-only* template in `references/review-prompts.md`.
+
+## Stop-review gate (optional, Claude Code host)
+
+An opt-in `Stop` hook (`hooks/hooks.json` → `scripts/stop_gate.py`) that makes
+a cross-model judge look at the uncommitted change **every time Claude is about
+to end a turn**, and blocks the stop with the judge's reason if it finds a
+blocker/important problem. It is off by default — a judge run can take minutes
+per turn.
+
+- **Enable** when the user asks ("turn on the review gate", "review every turn"):
+  `python3 <skill-dir>/scripts/stop_gate.py --enable [--cli codex|claude|opencode] [--model M] [--effort E]`
+  (default judge `codex`). **Disable:** `--disable`. **Check:** `--status`.
+  The setting lives in the repo's git dir (`.git/ai-review-stop-gate.json`), so
+  it is per-repo, never committed, and needs no restart.
+- It only runs when the tree changed since its last review (a fingerprint of
+  `git status` + `git diff HEAD` + untracked file contents), so turns without
+  edits cost nothing, and a BLOCK is raised once — if you answer it without
+  changing code, the next stop passes (no infinite loop). A tree counts as
+  reviewed only after a valid ALLOW/BLOCK, so a failed judge run is retried on
+  the next stop.
+- The judge is read-only (same `read_only` enforcement), fed Claude's last
+  message as context, and answers `ALLOW:`/`BLOCK:` on its first line. Any gate
+  failure (CLI missing, timeout, unparseable answer) **fails open** with a
+  visible warning rather than trapping the session.
+- When a stop is blocked, treat the reason like a judge finding: confirm it at
+  the cited location, then fix or rebut.
 
 ## Notes and edge cases
 

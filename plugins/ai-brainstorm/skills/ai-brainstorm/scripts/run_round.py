@@ -38,6 +38,18 @@ ROUND CONFIG JSON
 }
   - session_id null/absent  -> fresh session (round 1)
   - session_id set          -> resume that session (round 2+)
+  - read_only true          -> codex only: force `sandbox_mode="read-only"` and
+                               `approval_policy="never"` for this run instead
+                               of inheriting ~/.codex/config.toml (claude and
+                               opencode are already read-only via disabled
+                               edit tools / the `plan` agent)
+  - output_schema <abs path> -> JSON Schema the final answer must match. claude
+                               gets it via --json-schema, codex via
+                               --output-schema (both enforced by the CLI);
+                               opencode gets it appended to the prompt. The
+                               answer is validated, retried once in the same
+                               session on mismatch, and returned parsed as
+                               `structured`.
   - model null/absent       -> the CLI's default model
   - effort null/absent      -> the CLI's default reasoning effort; else the
                                reasoning-effort level (claude: low|medium|high|
@@ -55,6 +67,7 @@ RESULT JSON (printed to stdout)
     {"name": "claude", "cli": "claude", "ok": true,
      "session_id": "<feed this into next round's config>",
      "verdict": "<full text of the agent's answer>",
+     "structured": null,        # parsed JSON when output_schema was set
      "prompt_chars": 12000,
      "prompt_hash": "sha256:...",
      "exit_code": 0, "duration_seconds": 123.4, "timed_out": false,
@@ -156,6 +169,99 @@ def _fenced_json_objects(text):
             yield json.loads(raw)
         except Exception:
             continue
+
+
+def _schema_errors(value, schema, path="$"):
+    """Return the first mismatch of value against a small JSON Schema subset.
+
+    Covers what the review schemas use: type (incl. type lists), enum,
+    required, properties, additionalProperties=false, items, minimum/maximum.
+    The CLIs enforce the schema themselves; this is the runner's backstop
+    (and the only check for opencode, which has no schema flag).
+    """
+    types = schema.get("type")
+    if types:
+        types = types if isinstance(types, list) else [types]
+        checks = {
+            "object": lambda v: isinstance(v, dict),
+            "array": lambda v: isinstance(v, list),
+            "string": lambda v: isinstance(v, str),
+            "boolean": lambda v: isinstance(v, bool),
+            "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+            "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+            "null": lambda v: v is None,
+        }
+        if not any(checks.get(t, lambda v: True)(value) for t in types):
+            return "%s: expected %s" % (path, "|".join(types))
+    if "enum" in schema and value not in schema["enum"]:
+        return "%s: %r not in %s" % (path, value, schema["enum"])
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            return "%s: below minimum %s" % (path, schema["minimum"])
+        if "maximum" in schema and value > schema["maximum"]:
+            return "%s: above maximum %s" % (path, schema["maximum"])
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        for key in schema.get("required", []):
+            if key not in value:
+                return "%s: missing `%s`" % (path, key)
+        if schema.get("additionalProperties") is False:
+            extra = [k for k in value if k not in props]
+            if extra:
+                return "%s: unexpected `%s`" % (path, extra[0])
+        for key, sub in props.items():
+            if key in value:
+                err = _schema_errors(value[key], sub, "%s.%s" % (path, key))
+                if err:
+                    return err
+    if isinstance(value, list) and isinstance(schema.get("items"), dict):
+        for idx, item in enumerate(value):
+            err = _schema_errors(item, schema["items"], "%s[%d]" % (path, idx))
+            if err:
+                return err
+    return None
+
+
+def _parse_structured(verdict, schema):
+    """Return (obj, error): the answer parsed and checked against schema.
+
+    Accepts a bare JSON answer (what --json-schema/--output-schema produce) or,
+    as a fallback for prompt-only enforcement, a fenced JSON block.
+    """
+    text = (verdict or "").strip()
+    candidates = []
+    try:
+        candidates.append(json.loads(text))
+    except Exception:
+        pass
+    candidates.extend(_fenced_json_objects(text))
+    if not candidates:
+        return None, "answer is not JSON"
+    error = None
+    for obj in candidates:
+        error = _schema_errors(obj, schema)
+        if error is None:
+            return obj, None
+    return None, error
+
+
+def _schema_retry_prompt(previous_verdict, validation_error, schema):
+    return """READ-ONLY: do not modify, create, or delete files.
+
+Your previous answer could not be used because it does not match the required JSON schema.
+
+Validation error: %s
+
+Return ONLY the corrected JSON object - no prose, no code fences - keeping the substantive content. Schema:
+
+%s
+
+Previous answer:
+
+--- BEGIN PREVIOUS ANSWER ---
+%s
+--- END PREVIOUS ANSWER ---
+""" % (validation_error, json.dumps(schema, indent=2), previous_verdict)
 
 
 # Composite ledger used by the symmetric_deliberation mode. Unlike the
@@ -440,6 +546,9 @@ def run_claude(agent, project_dir, prompt_text, timeout):
     if agent.get("effort"):
         # claude reasoning effort: low|medium|high|xhigh|max
         cmd += ["--effort", agent["effort"]]
+    if agent.get("_schema_text"):
+        # the result event's `result` then holds the schema-valid JSON string
+        cmd += ["--json-schema", agent["_schema_text"]]
 
     code, out, err, secs, timed_out = _run(cmd, project_dir, prompt_text, timeout)
 
@@ -480,9 +589,11 @@ def run_claude(agent, project_dir, prompt_text, timeout):
 def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
     """Run the Codex CLI headless, inheriting the user's global permissions.
 
-    The runner deliberately does not override `sandbox_mode`, `approval_policy`,
+    By default the runner does not override `sandbox_mode`, `approval_policy`,
     or permission profiles. `~/.codex/config.toml` is the single source of
-    truth, so global MCP approvals and network access keep working. `-o`
+    truth, so global MCP approvals and network access keep working. An agent
+    with `read_only: true` (ai-review judges) is forced into the read-only
+    sandbox with approvals off instead. `-o`
     mirrors the final answer to a file. The session id is the `thread_id` from
     the first `thread.started` JSONL event - feed it back to `codex exec resume`
     for later rounds.
@@ -504,6 +615,12 @@ def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
     if agent.get("effort"):
         # codex reasoning effort: minimal|low|medium|high (none for gpt-5.5)
         cmd += ["-c", "model_reasoning_effort=%s" % agent["effort"]]
+    if agent.get("read_only"):
+        # Hard OS sandbox for judges, regardless of the user's global
+        # sandbox_mode (e.g. workspace-write). Works for `exec resume` too.
+        cmd += ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+    if agent.get("output_schema"):
+        cmd += ["--output-schema", agent["output_schema"]]
 
     # clear any stale -o file from a previous attempt
     try:
@@ -743,6 +860,23 @@ def run_agent(agent, cfg):
                        session_id=agent.get("session_id"), cost_usd=None,
                        error="could not read prompt_file: %s" % exc)
 
+    schema = None
+    if agent.get("output_schema"):
+        try:
+            with open(agent["output_schema"], "r", encoding="utf-8") as fh:
+                schema_text = fh.read()
+            schema = json.loads(schema_text)
+        except Exception as exc:
+            return _result(agent, -1, 0.0, False, "", "", ok=False, verdict="",
+                           session_id=agent.get("session_id"), cost_usd=None,
+                           error="could not read output_schema: %s" % exc)
+        agent = dict(agent, _schema_text=schema_text)
+        if agent["cli"] == "opencode":
+            # opencode has no schema flag: enforce by instruction + validation.
+            prompt_text += ("\n\n# Output format\n\nReturn ONLY one JSON object "
+                            "(no prose, no code fences) matching this JSON "
+                            "Schema:\n\n" + schema_text)
+
     cli = agent["cli"]
     sys.stderr.write("  [%s] starting (%s)...\n" % (agent["name"], cli))
     sys.stderr.flush()
@@ -799,7 +933,32 @@ def run_agent(agent, cfg):
         res = _invoke()
         _record_attempt(res)
 
-    expected_ledger = _expected_ledger_kind(prompt_text)
+    if schema is not None:
+        res["structured"] = None
+        obj, schema_error = (None, None)
+        if res.get("ok"):
+            obj, schema_error = _parse_structured(res.get("verdict"), schema)
+        if schema_error and not res.get("timed_out"):
+            sys.stderr.write("  [%s] answer does not match schema (%s) - retrying...\n"
+                             % (agent["name"], schema_error))
+            sys.stderr.flush()
+            retry_agent = dict(agent)
+            retry_agent["session_id"] = res.get("session_id") or agent.get("session_id")
+            res = _invoke(prompt_override=_schema_retry_prompt(
+                res.get("verdict") or "", schema_error, schema),
+                agent_override=retry_agent)
+            res["schema_retry"] = True
+            _record_attempt(res)
+            obj, schema_error = (None, None)
+            if res.get("ok"):
+                obj, schema_error = _parse_structured(res.get("verdict"), schema)
+        if schema_error:
+            res["ok"] = False
+            res["error"] = "answer does not match output_schema: " + schema_error
+        res["structured"] = obj
+        expected_ledger = None  # the schema replaces the fenced-ledger check
+    else:
+        expected_ledger = _expected_ledger_kind(prompt_text)
     validation_error = None
     if res.get("ok") and expected_ledger:
         validation_error = _validate_ledger_block(res.get("verdict") or "",

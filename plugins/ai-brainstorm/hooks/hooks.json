@@ -1,0 +1,16 @@
+{
+  "description": "Opt-in ai-review stop-time review gate; a no-op until enabled per repo with `stop_gate.py --enable`.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/ai-review/scripts/stop_gate.py\"",
+            "timeout": 900
+          }
+        ]
+      }
+    ]
+  }
+}

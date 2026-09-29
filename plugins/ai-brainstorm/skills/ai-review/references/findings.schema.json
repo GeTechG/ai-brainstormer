@@ -1,0 +1,41 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "findings", "verdict", "questions"],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "2-4 sentences: a terse ship/no-ship assessment and the headline issues."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "severity", "dimension", "file", "line", "claim", "evidence",
+                     "fix_suggestion", "confidence", "pre_existing", "status"],
+        "properties": {
+          "id": {"type": "string"},
+          "severity": {"type": "string", "enum": ["blocker", "important", "nit"]},
+          "dimension": {"type": "string", "enum": ["correctness", "edge-cases", "security",
+            "conventions", "simplicity", "tests", "architecture", "performance",
+            "prod-readiness", "docs"]},
+          "file": {"type": "string"},
+          "line": {"type": "string", "description": "\"42\" or \"40-48\""},
+          "claim": {"type": "string", "description": "What is wrong, specifically."},
+          "evidence": {"type": "string", "description": "Why it is a problem - concrete and checkable; say so explicitly when it rests on an inference."},
+          "fix_suggestion": {"type": "string"},
+          "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+          "pre_existing": {"type": "boolean"},
+          "status": {"type": "string", "enum": ["open", "resolved", "rebutted", "acknowledged"]}
+        }
+      }
+    },
+    "verdict": {"type": "string", "enum": ["CHANGES_REQUESTED", "CLEAN"]},
+    "questions": {
+      "type": "array",
+      "description": "Decisions or facts only the user has that block a finding; empty if none.",
+      "items": {"type": "string"}
+    }
+  }
+}
