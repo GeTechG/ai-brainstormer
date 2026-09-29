@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """
-stop_gate.py - opt-in Claude Code Stop hook for ai-review.
+stop_gate.py - opt-in stop-time review gate for ai-review.
+
+Hosts: Claude Code and Codex run it as the plugin's `Stop` command hook
+(hooks/hooks.json; both speak the same stdin/stdout JSON). opencode runs it
+from the `opencode/ai-review-stop-gate.js` plugin on `session.idle`, passing
+`"host": "opencode"`, and turns a block into a follow-up prompt.
 
 When enabled for a repo, every time Claude is about to end a turn and the
 working tree changed since the last gate review, a read-only judge of another
@@ -10,17 +15,23 @@ model family reviews the uncommitted change and either lets the stop through
 
 USAGE
   python3 stop_gate.py                 # hook mode: reads the Stop hook JSON on stdin
-  python3 stop_gate.py --enable [--cli codex|claude|opencode] [--model M] [--effort E]
+  python3 stop_gate.py --enable [--cli auto|codex|claude|opencode] [--model M] [--effort E]
+
+`--cli auto` (default) picks the other model family per host: Claude Code ->
+codex, Codex -> claude, opencode -> codex.
   python3 stop_gate.py --disable
   python3 stop_gate.py --status
+  python3 stop_gate.py --mark-reviewed <fingerprint>   # opencode plugin, after delivery
 
 Settings + state live in `<git-dir>/ai-review-stop-gate.json`: per-repo, never
 committed, no restart needed. A tree fingerprint is recorded as reviewed only
-after the judge returns a valid ALLOW/BLOCK, so an unchanged tree is never
+after the judge returns a valid ALLOW/BLOCK (for opencode: only after the plugin
+delivered it, via --mark-reviewed), so an unchanged tree is never
 reviewed twice (bounding the block/answer loop) while a failed review is
 retried on the next stop. While a judge runs, an `in_flight` marker (expiring
 after the judge timeout) stops a nested `claude -p` judge from re-triggering
-the gate. Gate failures fail open with a visible warning.
+the gate. Headless agents launched by run_round.py carry AI_REVIEW_JUDGE=1 and
+are never gated. Gate failures fail open with a visible warning.
 
 Standard library only; reuses the CLI runners from ai-brainstorm/run_round.py.
 """
@@ -127,8 +138,22 @@ def parse_answer(text):
     return None, text[:300]
 
 
+def detect_host(inp):
+    """Which agent fired the hook: opencode says so; Codex adds `turn_id`."""
+    if inp.get("host"):
+        return inp["host"]
+    return "codex" if "turn_id" in inp else "claude"
+
+
+def judge_cli(cfg, inp):
+    cli = cfg.get("cli") or "auto"
+    if cli != "auto":
+        return cli
+    return "claude" if detect_host(inp) == "codex" else "codex"
+
+
 def run_judge(root, cfg, last_message):
-    agent = {"name": "stop-gate", "cli": cfg.get("cli", "codex"),
+    agent = {"name": "stop-gate", "cli": cfg["cli"],
              "model": cfg.get("model"), "effort": cfg.get("effort"),
              "session_id": None, "read_only": True}
     block = ("Claude's last message (context only, not evidence):\n" + last_message
@@ -149,6 +174,8 @@ def _emit(payload):
 
 
 def hook(inp):
+    if os.environ.get("AI_REVIEW_JUDGE"):
+        return  # a headless judge/brainstorm agent launched by run_round.py
     cwd = inp.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     root, path = _repo(cwd)
     if not path:
@@ -166,14 +193,16 @@ def hook(inp):
         return  # a judge is reviewing this tree right now (e.g. nested claude -p)
     cfg["in_flight"] = {"fp": fp, "since": time.time()}
     _save(path, cfg)
+    cli = judge_cli(cfg, inp)
     try:
-        res = run_judge(root, cfg, str(inp.get("last_assistant_message") or "").strip())
+        res = run_judge(root, dict(cfg, cli=cli),
+                        str(inp.get("last_assistant_message") or "").strip())
     finally:
         cfg = _load(path) or cfg  # --disable/--enable may have run meanwhile
         cfg.pop("in_flight", None)
         if cfg.get("enabled"):
             _save(path, cfg)
-    name = "ai-review stop gate (%s)" % cfg.get("cli", "codex")
+    name = "ai-review stop gate (%s)" % cli
     if fingerprint(root) != fp:
         _emit({"systemMessage": "%s: the judge MODIFIED the working tree despite "
                "read-only mode - inspect `git status`." % name})
@@ -182,13 +211,21 @@ def hook(inp):
         _emit({"systemMessage": "%s did not run (%s); stop allowed." % (name, res.get("error"))})
         return
     decision, reason = parse_answer(res.get("verdict"))
-    if decision is not None and cfg.get("enabled"):
+    deferred = detect_host(inp) == "opencode"
+    if decision is not None and cfg.get("enabled") and not deferred:
         cfg["last_fingerprint"] = fp  # only a valid decision marks the tree reviewed
         _save(path, cfg)
     if decision == "block":
-        _emit({"decision": "block",
+        out = {"decision": "block",
                "reason": "%s found issues to fix (or rebut with evidence) before "
-                         "stopping:\n%s" % (name, reason)})
+                         "stopping:\n%s" % (name, reason)}
+        if deferred:
+            out["fingerprint"] = fp
+        _emit(out)
+    elif decision == "allow" and deferred:
+        # opencode cannot veto a stop: its plugin delivers the verdict and only
+        # then calls --mark-reviewed, so a session that ends first loses nothing.
+        _emit({"decision": "allow", "fingerprint": fp})
     elif decision is None:
         _emit({"systemMessage": "%s returned an unexpected answer; stop allowed: %s"
                % (name, reason)})
@@ -200,12 +237,13 @@ def main():
     group.add_argument("--enable", action="store_true")
     group.add_argument("--disable", action="store_true")
     group.add_argument("--status", action="store_true")
-    ap.add_argument("--cli", choices=("codex", "claude", "opencode"), default="codex")
+    group.add_argument("--mark-reviewed", metavar="FINGERPRINT")
+    ap.add_argument("--cli", choices=("auto", "codex", "claude", "opencode"), default="auto")
     ap.add_argument("--model")
     ap.add_argument("--effort")
     args = ap.parse_args()
 
-    if not (args.enable or args.disable or args.status):
+    if not (args.enable or args.disable or args.status or args.mark_reviewed):
         raw = sys.stdin.read().strip()
         try:
             hook(json.loads(raw) if raw else {})
@@ -217,6 +255,12 @@ def main():
     if not path:
         print("not inside a git repository", file=sys.stderr)
         return 1
+    if args.mark_reviewed:
+        cfg = _load(path)
+        if cfg and cfg.get("enabled"):
+            cfg["last_fingerprint"] = args.mark_reviewed
+            _save(path, cfg)
+        return 0
     if args.enable:
         _save(path, {"enabled": True, "cli": args.cli, "model": args.model,
                      "effort": args.effort, "last_fingerprint": None})

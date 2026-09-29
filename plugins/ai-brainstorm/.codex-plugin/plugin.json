@@ -1,6 +1,6 @@
 {
   "name": "ai-brainstorm",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "description": "Multi-agent cross-model brainstorming and adversarial code review for Claude Code, Codex, and opencode.",
   "author": {
     "name": "sergey",
@@ -20,6 +20,7 @@
     "cross-model"
   ],
   "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
   "interface": {
     "displayName": "AI Brainstorm",
     "shortDescription": "Cross-model brainstorming and code review.",
@@ -29,7 +30,8 @@
     "capabilities": [
       "Read",
       "Write",
-      "Shell"
+      "Shell",
+      "Lifecycle hooks"
     ],
     "defaultPrompt": [
       "Run a cross-model brainstorm about this project.",

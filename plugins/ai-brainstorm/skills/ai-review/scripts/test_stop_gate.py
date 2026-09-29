@@ -59,7 +59,7 @@ class HookState(unittest.TestCase):
             with open(os.path.join(root, "a.txt"), "w") as fh:
                 fh.write("1\n")
             _, path = sg._repo(root)
-            sg._save(path, {"enabled": True, "cli": "codex"})
+            sg._save(path, {"enabled": True, "cli": "auto"})
             calls = []
             answers = [{"ok": False, "error": "boom"},
                        {"ok": True, "verdict": "ALLOW: fine"}]
@@ -74,6 +74,50 @@ class HookState(unittest.TestCase):
             cfg = sg._load(path)
             self.assertEqual(cfg["last_fingerprint"], sg.fingerprint(root))
             self.assertNotIn("in_flight", cfg)
+
+    def test_opencode_defers_marking_until_delivered(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = lambda *a: subprocess.run(["git", "-C", root] + list(a),
+                                            check=True, capture_output=True)
+            run("init", "-q")
+            with open(os.path.join(root, "a.txt"), "w") as fh:
+                fh.write("1\n")
+            _, path = sg._repo(root)
+            sg._save(path, {"enabled": True, "cli": "auto"})
+            calls = []
+            orig = sg.run_judge
+            sg.run_judge = lambda *a: (calls.append(1), {"ok": True, "verdict": "BLOCK: bug"})[1]
+            try:
+                sg.hook({"cwd": root, "host": "opencode"})
+                sg.hook({"cwd": root, "host": "opencode"})  # not delivered -> retried
+            finally:
+                sg.run_judge = orig
+            self.assertEqual(len(calls), 2)
+            self.assertIsNone(sg._load(path).get("last_fingerprint"))
+            subprocess.run([sys.executable, sg.__file__, "--mark-reviewed", "abc"],
+                           cwd=root, check=True, capture_output=True)
+            self.assertEqual(sg._load(path)["last_fingerprint"], "abc")
+
+    def test_headless_judges_are_never_gated(self):
+        calls = []
+        orig = sg.run_judge
+        sg.run_judge = lambda *a: calls.append(1)
+        os.environ["AI_REVIEW_JUDGE"] = "1"
+        try:
+            sg.hook({"cwd": os.getcwd()})
+        finally:
+            del os.environ["AI_REVIEW_JUDGE"]
+            sg.run_judge = orig
+        self.assertEqual(calls, [])
+
+
+class JudgeCli(unittest.TestCase):
+    def test_auto_picks_other_family_per_host(self):
+        auto = {"cli": "auto"}
+        self.assertEqual(sg.judge_cli(auto, {}), "codex")                 # Claude Code
+        self.assertEqual(sg.judge_cli(auto, {"turn_id": "t"}), "claude")  # Codex
+        self.assertEqual(sg.judge_cli(auto, {"host": "opencode"}), "codex")
+        self.assertEqual(sg.judge_cli({"cli": "opencode"}, {"turn_id": "t"}), "opencode")
 
 
 if __name__ == "__main__":

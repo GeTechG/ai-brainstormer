@@ -114,6 +114,9 @@ def _run(cmd, cwd, stdin_text, timeout):
     start = time.time()
     proc = subprocess.Popen(
         cmd, cwd=cwd,
+        # Marks headless agents so the ai-review stop gate (a Stop hook /
+        # opencode plugin they would otherwise load) skips their turns.
+        env=dict(os.environ, AI_REVIEW_JUDGE="1"),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True,
     )

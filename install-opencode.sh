@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Install the ai-brainstorm plugin skills for opencode.
+# Install the ai-brainstorm plugin skills (and the ai-review stop-gate plugin)
+# for opencode.
 #
 # opencode discovers skills from (see https://opencode.ai/docs/skills/):
 #   - ~/.config/opencode/skills/<name>/SKILL.md   (global)
 #   - <project>/.opencode/skills/<name>/SKILL.md  (project)
+# and plugins from the sibling plugins/ dir (https://opencode.ai/docs/plugins/).
+# The stop-gate plugin is a no-op until enabled per repo with
+#   python3 <skills>/ai-review/scripts/stop_gate.py --enable
 #
 # Usage:
 #   ./install-opencode.sh                    # global (~/.config/opencode/skills)
@@ -31,6 +35,8 @@ while [ $# -gt 0 ]; do
 done
 
 src="$(cd "$(dirname "$0")/plugins/ai-brainstorm/skills" && pwd)"
+plugin_src="$(cd "$src/../opencode" && pwd)/ai-review-stop-gate.js"
+plugin_dest="$(dirname "$dest")/plugins"
 [ -d "$src" ] || { echo "error: skills dir not found: $src" >&2; exit 1; }
 
 mkdir -p "$dest"
@@ -51,6 +57,19 @@ for skill in ai-brainstorm ai-review; do
   fi
 done
 
+mkdir -p "$plugin_dest"
+plugin_target="$plugin_dest/ai-review-stop-gate.js"
+if [ -e "$plugin_target" ] && [ ! -L "$plugin_target" ] && [ "$mode" = link ]; then
+  echo "skip stop-gate plugin: real file already exists at $plugin_target (remove it or use --copy)" >&2
+elif [ "$mode" = link ]; then
+  ln -sfn "$plugin_src" "$plugin_target"
+  echo "linked  ai-review-stop-gate.js -> $plugin_target"
+else
+  rm -f "$plugin_target"
+  cp "$plugin_src" "$plugin_target"
+  echo "copied  ai-review-stop-gate.js -> $plugin_target"
+fi
+
 echo
-echo "Done. Open a new opencode session so it picks up the skills."
+echo "Done. Open a new opencode session so it picks up the skills and the plugin."
 echo "Check inside opencode: the skill tool should list ai-brainstorm and ai-review."

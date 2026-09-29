@@ -629,17 +629,32 @@ agreement/divergence handling, and the no-resume rebuttal semantics live in
 `references/dual-diff-mode.md` — read it before running this mode.** The judge
 prompt is the *Judge diff-only* template in `references/review-prompts.md`.
 
-## Stop-review gate (optional, Claude Code host)
+## Stop-review gate (optional; Claude Code, Codex, opencode)
 
-An opt-in `Stop` hook (`hooks/hooks.json` → `scripts/stop_gate.py`) that makes
-a cross-model judge look at the uncommitted change **every time Claude is about
-to end a turn**, and blocks the stop with the judge's reason if it finds a
-blocker/important problem. It is off by default — a judge run can take minutes
-per turn.
+An opt-in gate that makes a cross-model judge look at the uncommitted change
+**every time the agent is about to end a turn**, and blocks the stop with the
+judge's reason if it finds a blocker/important problem. It is off by default —
+a judge run can take minutes per turn. One script, `scripts/stop_gate.py`,
+serves all three hosts:
+
+- **Claude Code / Codex:** the plugin's `Stop` command hook
+  (`hooks/hooks.json`; Codex reads it via `"hooks"` in `.codex-plugin/plugin.json`
+  and speaks the same hook JSON). Codex runs plugin hooks only after the user
+  trusts them once in `/hooks`.
+- **opencode:** the `opencode/ai-review-stop-gate.js` plugin (installed by
+  `install-opencode.sh`) runs the script on `session.idle` of a root session
+  and turns a BLOCK into a follow-up prompt, since opencode cannot veto a stop.
+  That needs a live session (the TUI): one-shot `opencode run` exits before the
+  judge answers. The plugin marks the tree reviewed only after it delivered the
+  verdict, so such a lost BLOCK is re-raised by the next session's review.
+- Headless agents launched by `run_round.py` (judges, brainstorm participants)
+  carry `AI_REVIEW_JUDGE=1` and are never gated, so an enabled gate does not
+  multiply review or brainstorm rounds.
 
 - **Enable** when the user asks ("turn on the review gate", "review every turn"):
-  `python3 <skill-dir>/scripts/stop_gate.py --enable [--cli codex|claude|opencode] [--model M] [--effort E]`
-  (default judge `codex`). **Disable:** `--disable`. **Check:** `--status`.
+  `python3 <skill-dir>/scripts/stop_gate.py --enable [--cli auto|codex|claude|opencode] [--model M] [--effort E]`
+  (default `auto`: the other model family per host — Claude Code → codex,
+  Codex → claude, opencode → codex). **Disable:** `--disable`. **Check:** `--status`.
   The setting lives in the repo's git dir (`.git/ai-review-stop-gate.json`), so
   it is per-repo, never committed, and needs no restart.
 - It only runs when the tree changed since its last review (a fingerprint of
