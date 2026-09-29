@@ -30,7 +30,7 @@ brainstormer/                          ← общий корень маркет�
 │       ├── hooks/
 │       │   └── hooks.json             ← Stop-хук стоп-гейта ai-review для Claude Code и Codex (выключен по умолчанию)
 │       ├── opencode/
-│       │   └── ai-review-stop-gate.js ← тот же стоп-гейт для opencode (session.idle)
+│       │   └── ai-review-stop-gate.js ← тот же стоп-гейт для opencode (API плагинов v1 и v2)
 │       └── skills/
 │           ├── ai-brainstorm/
 │           │   ├── SKILL.md           ← рабочий процесс оркестратора штурма
@@ -207,8 +207,9 @@ JSON по `findings.schema.json`, который форсит сам CLI (`--out
 (`BLOCK:`), пока замечание не исправлено или не оспорено. Судья выбирается
 автоматически по хосту: из Claude Code — codex, из Codex — claude, из opencode —
 codex. В Claude Code и Codex это `Stop`-хук плагина (в Codex хук нужно один раз
-доверить в `/hooks`); в opencode — плагин `ai-review-stop-gate.js`, который ставит
-`install-opencode.sh` и который превращает `BLOCK` в follow-up промпт. Включается
+доверить в `/hooks`); в opencode — плагин `ai-review-stop-gate.js` (работает и с API плагинов v1, и
+с v2), который ставит `install-opencode.sh` и который превращает `BLOCK` в
+follow-up промпт. Включается
 на репозиторий (`stop_gate.py --enable|--disable|--status`), настройка хранится в
 `.git/`. Ходы без изменений дерева бесплатны; сбой гейта не блокирует сессию.
 

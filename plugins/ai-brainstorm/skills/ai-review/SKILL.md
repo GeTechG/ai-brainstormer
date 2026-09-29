@@ -642,8 +642,11 @@ serves all three hosts:
   and speaks the same hook JSON). Codex runs plugin hooks only after the user
   trusts them once in `/hooks`.
 - **opencode:** the `opencode/ai-review-stop-gate.js` plugin (installed by
-  `install-opencode.sh`) runs the script on `session.idle` of a root session
-  and turns a BLOCK into a follow-up prompt, since opencode cannot veto a stop.
+  `install-opencode.sh`) runs the script when a root session finishes a turn
+  and turns a BLOCK into a follow-up prompt, since opencode has no hook that can
+  veto a stop. One default export serves both plugin APIs: v2 `setup(ctx)`
+  (`session.execution.succeeded` via `ctx.event.subscribe`) and v1 `server()`
+  (`session.idle`).
   That needs a live session (the TUI): one-shot `opencode run` exits before the
   judge answers. The plugin marks the tree reviewed only after it delivered the
   verdict, so such a lost BLOCK is re-raised by the next session's review.
