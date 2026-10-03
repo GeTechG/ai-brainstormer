@@ -58,7 +58,7 @@ class HookState(unittest.TestCase):
             run("init", "-q")
             with open(os.path.join(root, "a.txt"), "w") as fh:
                 fh.write("1\n")
-            _, path = sg._repo(root)
+            _, path, _ = sg._repo(root)
             sg._save(path, {"enabled": True, "cli": "auto"})
             calls = []
             answers = [{"ok": False, "error": "boom"},
@@ -82,7 +82,7 @@ class HookState(unittest.TestCase):
             run("init", "-q")
             with open(os.path.join(root, "a.txt"), "w") as fh:
                 fh.write("1\n")
-            _, path = sg._repo(root)
+            _, path, _ = sg._repo(root)
             sg._save(path, {"enabled": True, "cli": "auto"})
             calls = []
             orig = sg.run_judge
@@ -97,6 +97,41 @@ class HookState(unittest.TestCase):
             subprocess.run([sys.executable, sg.__file__, "--mark-reviewed", "abc"],
                            cwd=root, check=True, capture_output=True)
             self.assertEqual(sg._load(path)["last_fingerprint"], "abc")
+
+    def test_linked_worktree_follows_main_settings_with_own_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, wt = os.path.join(tmp, "main"), os.path.join(tmp, "wt")
+            os.mkdir(root)
+            run = lambda *a: subprocess.run(["git", "-C", root] + list(a),
+                                            check=True, capture_output=True)
+            gate = lambda cwd, flag: subprocess.run(
+                [sys.executable, sg.__file__, flag], cwd=cwd, check=True, capture_output=True)
+            run("init", "-q")
+            run("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "i",
+                "--allow-empty")
+            run("worktree", "add", "-q", wt)
+            with open(os.path.join(wt, "a.txt"), "w") as fh:
+                fh.write("1\n")
+            calls = []
+            orig = sg.run_judge
+            sg.run_judge = lambda *a: (calls.append(1), {"ok": True, "verdict": "ALLOW: ok"})[1]
+            try:
+                sg.hook({"cwd": wt})                 # not enabled anywhere
+                self.assertEqual(len(calls), 0)
+                gate(root, "--enable")
+                sg.hook({"cwd": wt})                 # main's --enable covers the worktree
+                sg.hook({"cwd": wt})                 # same tree: reviewed once
+                self.assertEqual(len(calls), 1)
+                _, main_path, _ = sg._repo(root)
+                self.assertIsNone(sg._load(main_path)["last_fingerprint"])  # state stays local
+                with open(os.path.join(wt, "a.txt"), "w") as fh:
+                    fh.write("2\n")
+                gate(wt, "--disable")                # from a worktree: repo-wide
+                sg.hook({"cwd": wt})
+                sg.hook({"cwd": root})
+                self.assertEqual(len(calls), 1)
+            finally:
+                sg.run_judge = orig
 
     def test_headless_judges_are_never_gated(self):
         calls = []

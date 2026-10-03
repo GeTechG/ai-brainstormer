@@ -659,7 +659,8 @@ serves all three hosts:
   (default `auto`: the other model family per host — Claude Code → codex,
   Codex → claude, opencode → codex). **Disable:** `--disable`. **Check:** `--status`.
   The setting lives in the repo's git dir (`.git/ai-review-stop-gate.json`), so
-  it is per-repo, never committed, and needs no restart.
+  it is per-repo, never committed, and needs no restart. Linked worktrees
+  follow the main checkout's setting and keep only their own review state.
 - It only runs when the tree changed since its last review (a fingerprint of
   `git status` + `git diff HEAD` + untracked file contents), so turns without
   edits cost nothing, and a BLOCK is raised once — if you answer it without

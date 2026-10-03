@@ -24,7 +24,9 @@ codex, Codex -> claude, opencode -> codex.
   python3 stop_gate.py --mark-reviewed <fingerprint>   # opencode plugin, after delivery
 
 Settings + state live in `<git-dir>/ai-review-stop-gate.json`: per-repo, never
-committed, no restart needed. A tree fingerprint is recorded as reviewed only
+committed, no restart needed. Linked worktrees follow the main checkout's
+settings (--enable/--disable there or in any worktree covers them all) and keep
+only their own review state. A tree fingerprint is recorded as reviewed only
 after the judge returns a valid ALLOW/BLOCK (for opencode: only after the plugin
 delivered it, via --mark-reviewed), so an unchanged tree is never
 reviewed twice (bounding the block/answer loop) while a failed review is
@@ -50,6 +52,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 import run_round as rr  # noqa: E402
 
 SETTINGS_NAME = "ai-review-stop-gate.json"
+STATE_KEYS = ("last_fingerprint", "in_flight")  # per worktree; the rest is per repo
 JUDGE_TIMEOUT = 840  # stays under the hook's 900s timeout in hooks.json
 
 PROMPT = """You are a code-review JUDGE running as a stop-time gate: another model
@@ -89,13 +92,15 @@ def _git(root, *args):
 
 
 def _repo(cwd):
-    root = _git(cwd, "rev-parse", "--show-toplevel")
-    if not root:
-        return None, None
-    root = root.strip()
-    path = _git(root, "rev-parse", "--path-format=absolute", "--git-path",
-                SETTINGS_NAME)
-    return root, (path.strip() if path else None)
+    """(root, state file of this worktree, settings file of the whole repo).
+
+    The two files are the same one except in a linked worktree."""
+    out = _git(cwd, "rev-parse", "--path-format=absolute", "--show-toplevel",
+               "--git-path", SETTINGS_NAME, "--git-common-dir")
+    if not out:
+        return None, None, None
+    root, path, common = out.splitlines()
+    return root, path, os.path.join(common, SETTINGS_NAME)
 
 
 def _load(path):
@@ -104,6 +109,16 @@ def _load(path):
             return json.load(fh)
     except (OSError, ValueError):
         return None
+
+
+def _load_cfg(path, common):
+    """Settings from the repo's file, review state from this worktree's."""
+    cfg = _load(path)
+    if common != path:
+        base = _load(common) or {}
+        cfg = dict({k: v for k, v in base.items() if k not in STATE_KEYS},
+                   **{k: v for k, v in (cfg or {}).items() if k in STATE_KEYS})
+    return cfg
 
 
 def _save(path, cfg):
@@ -177,10 +192,10 @@ def hook(inp):
     if os.environ.get("AI_REVIEW_JUDGE"):
         return  # a headless judge/brainstorm agent launched by run_round.py
     cwd = inp.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-    root, path = _repo(cwd)
+    root, path, common = _repo(cwd)
     if not path:
         return
-    cfg = _load(path)
+    cfg = _load_cfg(path, common)
     if not cfg or not cfg.get("enabled"):
         return
     if not (_git(root, "status", "--porcelain=v1", "--untracked-files=all") or "").strip():
@@ -198,7 +213,7 @@ def hook(inp):
         res = run_judge(root, dict(cfg, cli=cli),
                         str(inp.get("last_assistant_message") or "").strip())
     finally:
-        cfg = _load(path) or cfg  # --disable/--enable may have run meanwhile
+        cfg = _load_cfg(path, common) or cfg  # --disable/--enable may have run meanwhile
         cfg.pop("in_flight", None)
         if cfg.get("enabled"):
             _save(path, cfg)
@@ -251,23 +266,23 @@ def main():
             _emit({"systemMessage": "ai-review stop gate error: %s" % exc})
         return 0
 
-    root, path = _repo(os.getcwd())
+    root, path, common = _repo(os.getcwd())
     if not path:
         print("not inside a git repository", file=sys.stderr)
         return 1
     if args.mark_reviewed:
-        cfg = _load(path)
+        cfg = _load_cfg(path, common)
         if cfg and cfg.get("enabled"):
             cfg["last_fingerprint"] = args.mark_reviewed
             _save(path, cfg)
         return 0
     if args.enable:
-        _save(path, {"enabled": True, "cli": args.cli, "model": args.model,
+        _save(common, {"enabled": True, "cli": args.cli, "model": args.model,
                      "effort": args.effort, "last_fingerprint": None})
-    elif args.disable and os.path.exists(path):
-        os.remove(path)
-    cfg = _load(path)
-    print(json.dumps({"repo": root, "settings": path,
+    elif args.disable and os.path.exists(common):
+        os.remove(common)
+    cfg = _load(common)
+    print(json.dumps({"repo": root, "settings": common,
                       "enabled": bool(cfg and cfg.get("enabled")),
                       "cli": cfg and cfg.get("cli"), "model": cfg and cfg.get("model"),
                       "effort": cfg and cfg.get("effort")}, indent=2))
