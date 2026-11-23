@@ -2,7 +2,7 @@
 """
 run_round.py - run one round of an AI brainstorm.
 
-Invokes each participating CLI agent (claude, codex, opencode, ...) in PARALLEL,
+Invokes each participating CLI agent (claude, codex, opencode, agy, ...) in PARALLEL,
 capturing each agent's verdict text and its CLI session id.
 This is the mechanical core of the ai-brainstorm skill: the orchestrator
 (Claude running the skill) decides *what* prompt each agent gets and *whether*
@@ -10,7 +10,7 @@ to run another round; this script just runs the calls reliably.
 
 Why a script and not raw Bash from the orchestrator:
   - Parallel subprocess management with timeouts is fiddly and error-prone.
-  - The two CLIs have different flags, output formats, and failure modes.
+  - The CLIs have different flags, output formats, and failure modes.
     In particular `codex exec` can exit 0 even when it failed, so success
     must be judged by "did we actually get an answer", not the exit code.
   - Centralising that here means the orchestrator never has to remember CLI
@@ -33,29 +33,33 @@ ROUND CONFIG JSON
     {"name": "codex",  "cli": "codex",  "model": null, "effort": null,
      "session_id": null, "prompt_file": "/abs/prompt-codex.md"},
     {"name": "opencode", "cli": "opencode", "model": null, "effort": null,
-     "session_id": null, "prompt_file": "/abs/prompt-opencode.md"}
+     "session_id": null, "prompt_file": "/abs/prompt-opencode.md"},
+    {"name": "agy", "cli": "agy", "model": null, "effort": null,
+     "session_id": null, "prompt_file": "/abs/prompt-agy.md"}
   ]
 }
   - session_id null/absent  -> fresh session (round 1)
   - session_id set          -> resume that session (round 2+)
   - read_only true          -> codex only: force `sandbox_mode="read-only"` and
                                `approval_policy="never"` for this run instead
-                               of inheriting ~/.codex/config.toml (claude and
-                               opencode are already read-only via disabled
-                               edit tools / the `plan` agent)
+                               of inheriting ~/.codex/config.toml (claude,
+                               opencode, and agy are already read-only via
+                               disabled edit tools / the `plan` agent /
+                               `write_file(*)` deny permission rule)
   - output_schema <abs path> -> JSON Schema the final answer must match. claude
-                               gets it via --json-schema, codex via
-                               --output-schema (both enforced by the CLI);
+                               and agy get it via --json-schema, codex via
+                               --output-schema (enforced by the CLI);
                                opencode gets it appended to the prompt. The
                                answer is validated, retried once in the same
                                session on mismatch, and returned parsed as
                                `structured`.
   - model null/absent       -> the CLI's default model
   - effort null/absent      -> the CLI's default reasoning effort; else the
-                               reasoning-effort level (claude: low|medium|high|
-                               xhigh|max via --effort; codex: minimal|low|medium|
-                               high via -c model_reasoning_effort=...; opencode:
-                               a provider-specific --variant level, e.g.
+                               reasoning-effort level (claude and agy:
+                               low|medium|high|xhigh|max via --effort; codex:
+                               minimal|low|medium|high via -c
+                               model_reasoning_effort=...; opencode: a
+                               provider-specific --variant level, e.g.
                                minimal|low|medium|high|max)
 
 RESULT JSON (printed to stdout)
@@ -77,9 +81,9 @@ RESULT JSON (printed to stdout)
      "error": null}
 
 `cost_usd` is the dollar cost when the CLI reports one (claude and opencode),
-else null (codex reports none). `tokens` is a normalized usage summary for all
-CLIs, so cost can be logged symmetrically even when `cost_usd` is null. Either
-may be null if the CLI did not report usage.
+else null (codex and agy report none). `tokens` is a normalized usage summary
+for all CLIs, so cost can be logged symmetrically even when `cost_usd` is null.
+Either may be null if the CLI did not report usage.
   ]
 }
 
@@ -774,15 +778,174 @@ def run_opencode(agent, project_dir, prompt_text, timeout):
 
 
 # --------------------------------------------------------------------------
+# agy (Antigravity)
+# --------------------------------------------------------------------------
+
+# Session-only settings for headless Antigravity runs: Deny > Ask > Allow, so
+# `write_file(*)` blocks all file-editing tools while `read_file(*)`,
+# `command(*)`, and `mcp(*)` stay available for headless investigation without
+# hanging or auto-denying on interactive permission prompts.
+_AGY_READONLY_SETTINGS = json.dumps({
+    "permissions": {
+        "deny": ["write_file(*)"],
+        "allow": ["read_file(*)", "command(*)", "mcp(*)"],
+    }
+}, separators=(",", ":"))
+
+
+def _parse_agy_stream(stdout, want_structured=False):
+    """Parse `agy --output-format stream-json` NDJSON events.
+
+    Events carry `conversation_id` at top level (`init`) or inside
+    `step_update` / `result`. Assistant text streams as `step_update` events
+    with `step_type == "agent_response"` and `text_delta`; the terminal
+    `event == "result"` object carries `status` ("SUCCESS"|"ERROR"), `response`,
+    optional `structured_output` (when `--json-schema` was passed), `error`,
+    `denied_actions`, and `usage` (`input_tokens`, `output_tokens`,
+    `thinking_tokens`, `cache_read_tokens`, `total_tokens`).
+
+    When `--json-schema` is used, `result.response` may concatenate earlier
+    intermediate text with the final JSON object, whereas
+    `result.structured_output` holds the exact schema-enforced object - prefer
+    it when present. On timeout (no `result` event), fall back to accumulated
+    `text_delta` chunks so partial answers are still recovered.
+    """
+    session_id = None
+    result_obj = None
+    usage = None
+    step_order = []
+    step_texts = {}
+
+    for ev in _iter_json_lines(stdout):
+        cid = ev.get("conversation_id")
+        if isinstance(cid, str) and cid:
+            session_id = cid
+
+        ev_type = ev.get("event")
+        if ev_type == "step_update":
+            su = ev.get("step_update")
+            if isinstance(su, dict):
+                su_cid = su.get("conversation_id")
+                if isinstance(su_cid, str) and su_cid:
+                    session_id = su_cid
+                if su.get("step_type") == "agent_response":
+                    delta = su.get("text_delta")
+                    if isinstance(delta, str) and delta:
+                        idx = su.get("step_index")
+                        if idx not in step_texts:
+                            step_order.append(idx)
+                            step_texts[idx] = []
+                        step_texts[idx].append(delta)
+                    if isinstance(su.get("usage"), dict):
+                        usage = su["usage"]
+        elif ev_type == "result":
+            res = ev.get("result")
+            if isinstance(res, dict):
+                result_obj = res
+                res_cid = res.get("conversation_id")
+                if isinstance(res_cid, str) and res_cid:
+                    session_id = res_cid
+                if isinstance(res.get("usage"), dict):
+                    usage = res["usage"]
+
+    verdict = ""
+    if result_obj:
+        if want_structured and result_obj.get("structured_output") is not None:
+            verdict = json.dumps(result_obj["structured_output"], ensure_ascii=False)
+        elif isinstance(result_obj.get("response"), str) and result_obj["response"].strip():
+            verdict = result_obj["response"].strip()
+        elif result_obj.get("structured_output") is not None:
+            verdict = json.dumps(result_obj["structured_output"], ensure_ascii=False)
+    if not verdict and step_order:
+        verdict = "\n".join("".join(step_texts[i]) for i in step_order).strip()
+    return result_obj, verdict, session_id, usage
+
+
+def run_agy(agent, project_dir, prompt_text, timeout):
+    """Run the Antigravity CLI (`agy`) headless, with file writes denied.
+
+    Uses `--input-format stream-json --output-format stream-json` so prompts of
+    any size pass cleanly on stdin as one NDJSON user message (avoiding argv
+    size limits) while streaming events so timeouts can still recover
+    `conversation_id` and partial assistant text.
+
+    Read-only guarantee: session-only `--settings` sets `write_file(*)` under
+    `permissions.deny` (Deny > Ask > Allow) while allowing `read_file(*)`,
+    `command(*)`, and `mcp(*)` so headless runs never auto-deny read-only shell
+    investigation. Like `claude` and `opencode`, `run_command` stays available
+    for read-only use and the post-run git guard is the backstop.
+    """
+    cmd = [
+        "agy",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--settings", _AGY_READONLY_SETTINGS,
+        "-p", "",
+    ]
+    if agent.get("session_id"):
+        cmd += ["--conversation", agent["session_id"]]
+    if agent.get("model"):
+        cmd += ["--model", agent["model"]]
+    if agent.get("effort"):
+        # agy reasoning effort: low|medium|high|xhigh|max
+        cmd += ["--effort", agent["effort"]]
+    if agent.get("output_schema"):
+        cmd += ["--json-schema", agent["output_schema"]]
+
+    stdin_payload = json.dumps(
+        {"event": "user", "message": {"content": prompt_text}},
+        ensure_ascii=False,
+    ) + "\n"
+    code, out, err, secs, timed_out = _run(cmd, project_dir, stdin_payload, timeout)
+
+    want_structured = bool(agent.get("output_schema"))
+    obj, verdict, session_id, usage = _parse_agy_stream(
+        out, want_structured=want_structured)
+    if obj is None and not verdict:
+        tail = (err or out)[-600:].strip()
+        return _result(agent, code, secs, timed_out, out, err, ok=False,
+                       verdict="", session_id=agent.get("session_id"),
+                       cost_usd=None,
+                       error="could not parse agy stream-json output. tail: " + tail)
+
+    status = (obj or {}).get("status")
+    is_error = bool(obj and (status not in (None, "SUCCESS") or obj.get("error")))
+    ok = (not is_error) and bool(verdict) and not timed_out
+    error = None
+    if timed_out and verdict:
+        error = "timed out after %ds (partial answer recovered)" % timeout
+    elif timed_out:
+        error = "timed out after %ds" % timeout
+    elif is_error:
+        detail = (obj or {}).get("error") or ("status=%s" % status)
+        error = "agy reported error: %s" % detail
+    elif not verdict:
+        denied = (obj or {}).get("denied_actions")
+        if denied:
+            error = "agy produced no response (denied_actions=%s)" % json.dumps(denied)
+        else:
+            tail = (err or out)[-600:].strip()
+            error = "agy returned an empty result" + (". tail: " + tail if tail else "")
+    res = _result(agent, code, secs, timed_out, out, err, ok=ok,
+                  verdict=verdict,
+                  session_id=session_id or agent.get("session_id"),
+                  cost_usd=None,
+                  tokens=_token_summary(usage), error=error)
+    res["usage"] = usage
+    return res
+
+
+# --------------------------------------------------------------------------
 # shared
 # --------------------------------------------------------------------------
 
 def _token_summary(usage):
     """Normalize a CLI usage object to {input, output, cache_*, total} or None.
 
-    claude and codex report token usage under different key names; collapsing
-    both to one small schema lets the orchestrator log usage symmetrically -
-    codex returns no dollar cost, so its tokens are the only comparable signal.
+    claude, codex, and agy report token usage under different key names;
+    collapsing them to one small schema lets the orchestrator log usage
+    symmetrically - codex and agy return no dollar cost, so their tokens are
+    the only comparable signal.
     """
     if not isinstance(usage, dict):
         return None
@@ -795,8 +958,8 @@ def _token_summary(usage):
         return 0
 
     inp = _g("input_tokens", "input")
-    out = _g("output_tokens", "output")
-    cache_read = _g("cache_read_input_tokens", "cached_input_tokens")
+    out = _g("output_tokens", "output") + _g("thinking_tokens")
+    cache_read = _g("cache_read_input_tokens", "cached_input_tokens", "cache_read_tokens")
     cache_create = _g("cache_creation_input_tokens")
     total = inp + out + cache_read + cache_create
     if total == 0:
@@ -880,14 +1043,14 @@ def run_agent(agent, cfg):
                             "(no prose, no code fences) matching this JSON "
                             "Schema:\n\n" + schema_text)
 
-    cli = agent["cli"]
+    cli = "agy" if agent["cli"] == "antigravity" else agent["cli"]
     sys.stderr.write("  [%s] starting (%s)...\n" % (agent["name"], cli))
     sys.stderr.flush()
 
-    if cli not in ("claude", "codex", "opencode"):
+    if cli not in ("claude", "codex", "opencode", "agy"):
         return _result(agent, -1, 0.0, False, "", "", ok=False, verdict="",
                        session_id=agent.get("session_id"), cost_usd=None,
-                       error="unknown cli: %s (expected claude, codex or opencode)" % cli)
+                       error="unknown cli: %s (expected claude, codex, opencode or agy)" % cli)
 
     def _stamp_prompt_telemetry(res, active_prompt):
         res["prompt_chars"] = len(active_prompt)
@@ -905,6 +1068,10 @@ def run_agent(agent, cfg):
         if cli == "opencode":
             return _stamp_prompt_telemetry(
                 run_opencode(active_agent, project_dir, active_prompt, timeout),
+                active_prompt)
+        if cli == "agy":
+            return _stamp_prompt_telemetry(
+                run_agy(active_agent, project_dir, active_prompt, timeout),
                 active_prompt)
         last_msg = os.path.join(raw_dir, "round-%s-%s.codex-last.txt"
                                 % (rnd, agent["name"]))
@@ -1025,7 +1192,7 @@ def run_agent(agent, cfg):
 
 def do_check(probe_claude=True):
     report = {"ok": True, "clis": {}}
-    for cli in ("claude", "codex", "opencode"):
+    for cli in ("claude", "codex", "opencode", "agy"):
         path = shutil.which(cli)
         info = {"installed": bool(path), "path": path, "version": None}
         if path:
@@ -1075,6 +1242,28 @@ def do_check(probe_claude=True):
                     "via env vars are still fine" % st.returncode)
         except Exception as exc:
             report["clis"]["opencode"]["auth"] = "could not check: %s" % exc
+
+    # agy fetches the live model catalog via `agy models` for free (no paid
+    # turn), which verifies both authentication and backend connectivity.
+    if report["clis"]["agy"]["installed"]:
+        try:
+            st = subprocess.run(["agy", "models"],
+                                capture_output=True, text=True, timeout=25)
+            model_lines = [
+                line.strip() for line in (st.stdout or "").splitlines()
+                if line.strip() and "Fetching available models" not in line
+            ]
+            if st.returncode == 0 and model_lines:
+                report["clis"]["agy"]["auth"] = (
+                    "%d model(s) available" % len(model_lines))
+            else:
+                tail = (st.stderr or st.stdout or "")[-300:].strip()
+                report["clis"]["agy"]["auth"] = (
+                    "FAILED (exit %s): %s" % (st.returncode, tail or "no models returned"))
+                report["ok"] = False
+        except Exception as exc:
+            report["clis"]["agy"]["auth"] = "could not check: %s" % exc
+            report["ok"] = False
 
     # claude has no headless auth-status command, so auth/connectivity requires
     # a tiny paid round-trip unless the caller explicitly opts out.

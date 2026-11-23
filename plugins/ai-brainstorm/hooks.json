@@ -1,0 +1,11 @@
+{
+  "ai-review-stop-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./skills/ai-review/scripts/stop_gate.py",
+        "timeout": 900
+      }
+    ]
+  }
+}

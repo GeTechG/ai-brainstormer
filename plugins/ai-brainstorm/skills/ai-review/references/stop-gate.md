@@ -1,0 +1,63 @@
+# Stop-review gate (Claude Code, Codex, opencode, Antigravity)
+
+Read this when the user asks to toggle, configure, or diagnose the opt-in
+stop-review gate ("turn on the review gate", "review every turn", "turn off the
+review gate", "review gate status").
+
+An opt-in gate that makes a cross-model judge look at the uncommitted change
+**every time the agent is about to end a turn**, and blocks the stop with the
+judge's reason if it finds a blocker/important problem. It is off by default —
+a judge run can take minutes per turn. One script, `scripts/stop_gate.py`,
+serves all four hosts:
+
+## How each host runs the gate
+
+- **Claude Code / Codex:** the plugin's `Stop` command hook
+  (`hooks/hooks.json`; Codex reads it via `"hooks"` in
+  `.codex-plugin/plugin.json` and speaks the same hook JSON). Codex runs plugin
+  hooks only after the user trusts them once in `/hooks`.
+- **Antigravity:** the plugin's root `hooks.json` registers the same
+  `stop_gate.py` as a `Stop` command hook. `stop_gate.py` detects Antigravity's
+  camelCase payload (`conversationId`/`hookEventName`), skips non-normal
+  terminations (`terminationReason != "NO_TOOL_CALL"`), emits
+  `{"decision": "continue", "reason": "..."}` on a BLOCK, and emits `{}` on
+  ALLOW (writing fail-open warnings to stderr).
+- **opencode:** the `opencode/ai-review-stop-gate.js` plugin (installed by
+  `install-opencode.sh`) runs the script when a root session finishes a turn
+  and turns a BLOCK into a follow-up prompt, since opencode has no hook that can
+  veto a stop. One default export serves both plugin APIs: v2 `setup(ctx)`
+  (`session.execution.succeeded` via `ctx.event.subscribe`) and v1 `server()`
+  (`session.idle`). That needs a live session (the TUI): one-shot `opencode run`
+  exits before the judge answers. The plugin marks the tree reviewed only after
+  it delivered the verdict, so such a lost BLOCK is re-raised by the next
+  session's review.
+- Headless agents launched by `run_round.py` (judges, brainstorm participants)
+  carry `AI_REVIEW_JUDGE=1` and are never gated, so an enabled gate does not
+  multiply review or brainstorm rounds.
+
+## CLI commands and behavior
+
+- **Enable:**
+  ```bash
+  python3 <skill-dir>/scripts/stop_gate.py --enable [--cli auto|codex|claude|opencode|agy] [--model M] [--effort E]
+  ```
+  Default `auto` picks the other model family per host: Claude Code → `codex`,
+  Codex → `claude`, opencode → `codex`, Antigravity → `codex`.
+- **Disable:** `python3 <skill-dir>/scripts/stop_gate.py --disable`
+- **Status:** `python3 <skill-dir>/scripts/stop_gate.py --status`
+- The setting lives in the repo's common git dir
+  (`.git/ai-review-stop-gate.json`), so it is per-repo, never committed, and
+  needs no restart. Linked worktrees follow the main checkout's setting and keep
+  only their own review state (`last_fingerprint`, `in_flight`).
+- It only runs when the tree changed since its last review (a fingerprint of
+  `git status` + `git diff HEAD` + untracked file contents), so turns without
+  edits cost nothing, and a BLOCK is raised once — if you answer it without
+  changing code, the next stop passes (no infinite loop). A tree counts as
+  reviewed only after a valid ALLOW/BLOCK, so a failed judge run is retried on
+  the next stop.
+- The judge is read-only (same `read_only` enforcement), fed the agent's last
+  message as context when available, and answers `ALLOW:`/`BLOCK:` on its first
+  line. Any gate failure (CLI missing, timeout, unparseable answer) **fails
+  open** with a visible warning rather than trapping the session.
+- When a stop is blocked, treat the reason like a judge finding: confirm it at
+  the cited location, then fix or rebut.

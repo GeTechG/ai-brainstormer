@@ -3,11 +3,14 @@
 stop_gate.py - opt-in stop-time review gate for ai-review.
 
 Hosts: Claude Code and Codex run it as the plugin's `Stop` command hook
-(hooks/hooks.json; both speak the same stdin/stdout JSON). opencode runs it
-from the `opencode/ai-review-stop-gate.js` plugin on `session.idle`, passing
-`"host": "opencode"`, and turns a block into a follow-up prompt.
+(hooks/hooks.json; both speak the same stdin/stdout JSON). Antigravity runs it
+as the plugin's root `hooks.json` `Stop` hook (camelCase stdin JSON, expects
+`{"decision": "continue", "reason": "..."}` to block or `{}` to allow).
+opencode runs it from the `opencode/ai-review-stop-gate.js` plugin on
+`session.idle` / `session.execution.succeeded`, passing `"host": "opencode"`,
+and turns a block into a follow-up prompt.
 
-When enabled for a repo, every time Claude is about to end a turn and the
+When enabled for a repo, every time the agent is about to end a turn and the
 working tree changed since the last gate review, a read-only judge of another
 model family reviews the uncommitted change and either lets the stop through
 (ALLOW) or blocks it with its reason (BLOCK). Disabled repos cost one
@@ -15,10 +18,10 @@ model family reviews the uncommitted change and either lets the stop through
 
 USAGE
   python3 stop_gate.py                 # hook mode: reads the Stop hook JSON on stdin
-  python3 stop_gate.py --enable [--cli auto|codex|claude|opencode] [--model M] [--effort E]
+  python3 stop_gate.py --enable [--cli auto|codex|claude|opencode|agy] [--model M] [--effort E]
 
 `--cli auto` (default) picks the other model family per host: Claude Code ->
-codex, Codex -> claude, opencode -> codex.
+codex, Codex -> claude, opencode -> codex, Antigravity -> codex.
   python3 stop_gate.py --disable
   python3 stop_gate.py --status
   python3 stop_gate.py --mark-reviewed <fingerprint>   # opencode plugin, after delivery
@@ -56,8 +59,8 @@ STATE_KEYS = ("last_fingerprint", "in_flight")  # per worktree; the rest is per 
 JUDGE_TIMEOUT = 840  # stays under the hook's 900s timeout in hooks.json
 
 PROMPT = """You are a code-review JUDGE running as a stop-time gate: another model
-(Claude) is about to end its turn, and you decide whether the current
-uncommitted change is fit to stop on.
+is about to end its turn, and you decide whether the current uncommitted change
+is fit to stop on.
 
 READ-ONLY: investigate freely (read, search, `git diff HEAD`, `git status`) but
 do NOT modify, create, or delete any file. Do not read `reviews/` or
@@ -67,13 +70,13 @@ Run `git status` and `git diff HEAD` yourself (include new untracked files) and
 review the change adversarially - try to break confidence in it, not validate
 it. Trace bad input, retries, concurrency, and partial failure; check trust
 boundaries, data loss, rollback/idempotency, races, empty/null/timeout paths,
-compatibility breaks, and whether the change does what Claude claims below.
+compatibility breaks, and whether the change does what the agent claims below.
 Check for second-order failures and stale state before you finalize.
 
 BLOCK only for a blocker (breaks production / security hole) or an important
 issue (a real bug or missing case) - never for style, naming, or speculative
 concerns. Ground every blocking claim in file:line from the code you read; do
-not treat Claude's message as proof that anything happened.
+not treat the agent's message as proof that anything happened.
 
 {LAST_MESSAGE}
 
@@ -154,14 +157,20 @@ def parse_answer(text):
 
 
 def detect_host(inp):
-    """Which agent fired the hook: opencode says so; Codex adds `turn_id`."""
-    if inp.get("host"):
-        return inp["host"]
+    """Which agent fired the hook: opencode says so; Antigravity sends camelCase
+    `conversationId`/`hookEventName`; Codex adds `turn_id`."""
+    host = inp.get("host")
+    if host:
+        return "agy" if host == "antigravity" else host
+    if "conversationId" in inp or "hookEventName" in inp:
+        return "agy"
     return "codex" if "turn_id" in inp else "claude"
 
 
 def judge_cli(cfg, inp):
     cli = cfg.get("cli") or "auto"
+    if cli == "antigravity":
+        cli = "agy"
     if cli != "auto":
         return cli
     return "claude" if detect_host(inp) == "codex" else "codex"
@@ -171,14 +180,16 @@ def run_judge(root, cfg, last_message):
     agent = {"name": "stop-gate", "cli": cfg["cli"],
              "model": cfg.get("model"), "effort": cfg.get("effort"),
              "session_id": None, "read_only": True}
-    block = ("Claude's last message (context only, not evidence):\n" + last_message
+    block = ("Agent's last message (context only, not evidence):\n" + last_message
              if last_message else "")
     prompt = PROMPT.replace("{LAST_MESSAGE}", block)
-    cli = agent["cli"]
+    cli = "agy" if agent["cli"] == "antigravity" else agent["cli"]
     if cli == "claude":
         return rr.run_claude(agent, root, prompt, JUDGE_TIMEOUT)
     if cli == "opencode":
         return rr.run_opencode(agent, root, prompt, JUDGE_TIMEOUT)
+    if cli == "agy":
+        return rr.run_agy(agent, root, prompt, JUDGE_TIMEOUT)
     with tempfile.TemporaryDirectory() as tmp:
         return rr.run_codex(agent, root, prompt, JUDGE_TIMEOUT,
                             os.path.join(tmp, "last.txt"))
@@ -188,23 +199,48 @@ def _emit(payload):
     sys.stdout.write(json.dumps(payload) + "\n")
 
 
+def _emit_allow(is_agy, warning=None):
+    """Allow the stop; Antigravity expects a JSON object on stdout and warnings on stderr."""
+    if is_agy:
+        if warning:
+            sys.stderr.write(warning + "\n")
+        _emit({})
+    elif warning:
+        _emit({"systemMessage": warning})
+
+
 def hook(inp):
+    host = detect_host(inp)
+    is_agy = (host == "agy")
     if os.environ.get("AI_REVIEW_JUDGE"):
+        _emit_allow(is_agy)
         return  # a headless judge/brainstorm agent launched by run_round.py
-    cwd = inp.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    if is_agy and inp.get("terminationReason") and inp["terminationReason"] != "NO_TOOL_CALL":
+        _emit_allow(True)
+        return  # canceled, errored, or hit a limit: never force continuation
+    workspace_paths = inp.get("workspacePaths") or []
+    cwd = (inp.get("cwd")
+           or (workspace_paths[0] if workspace_paths else None)
+           or os.environ.get("CLAUDE_PROJECT_DIR")
+           or os.getcwd())
     root, path, common = _repo(cwd)
     if not path:
+        _emit_allow(is_agy)
         return
     cfg = _load_cfg(path, common)
     if not cfg or not cfg.get("enabled"):
+        _emit_allow(is_agy)
         return
     if not (_git(root, "status", "--porcelain=v1", "--untracked-files=all") or "").strip():
+        _emit_allow(is_agy)
         return  # clean tree: nothing to review
     fp = fingerprint(root)
     if fp == cfg.get("last_fingerprint"):
+        _emit_allow(is_agy)
         return  # already reviewed this exact tree
     flight = cfg.get("in_flight") or {}
     if flight.get("fp") == fp and time.time() - flight.get("since", 0) < JUDGE_TIMEOUT + 60:
+        _emit_allow(is_agy)
         return  # a judge is reviewing this tree right now (e.g. nested claude -p)
     cfg["in_flight"] = {"fp": fp, "since": time.time()}
     _save(path, cfg)
@@ -219,31 +255,36 @@ def hook(inp):
             _save(path, cfg)
     name = "ai-review stop gate (%s)" % cli
     if fingerprint(root) != fp:
-        _emit({"systemMessage": "%s: the judge MODIFIED the working tree despite "
-               "read-only mode - inspect `git status`." % name})
+        _emit_allow(is_agy, "%s: the judge MODIFIED the working tree despite "
+                    "read-only mode - inspect `git status`." % name)
         return
     if not res.get("ok"):
-        _emit({"systemMessage": "%s did not run (%s); stop allowed." % (name, res.get("error"))})
+        _emit_allow(is_agy, "%s did not run (%s); stop allowed." % (name, res.get("error")))
         return
     decision, reason = parse_answer(res.get("verdict"))
-    deferred = detect_host(inp) == "opencode"
+    deferred = (host == "opencode")
     if decision is not None and cfg.get("enabled") and not deferred:
         cfg["last_fingerprint"] = fp  # only a valid decision marks the tree reviewed
         _save(path, cfg)
     if decision == "block":
-        out = {"decision": "block",
-               "reason": "%s found issues to fix (or rebut with evidence) before "
-                         "stopping:\n%s" % (name, reason)}
-        if deferred:
-            out["fingerprint"] = fp
-        _emit(out)
+        msg = ("%s found issues to fix (or rebut with evidence) before "
+               "stopping:\n%s" % (name, reason))
+        if is_agy:
+            _emit({"decision": "continue", "reason": msg})
+        else:
+            out = {"decision": "block", "reason": msg}
+            if deferred:
+                out["fingerprint"] = fp
+            _emit(out)
     elif decision == "allow" and deferred:
         # opencode cannot veto a stop: its plugin delivers the verdict and only
         # then calls --mark-reviewed, so a session that ends first loses nothing.
         _emit({"decision": "allow", "fingerprint": fp})
+    elif decision == "allow":
+        _emit_allow(is_agy)
     elif decision is None:
-        _emit({"systemMessage": "%s returned an unexpected answer; stop allowed: %s"
-               % (name, reason)})
+        _emit_allow(is_agy, "%s returned an unexpected answer; stop allowed: %s"
+                    % (name, reason))
 
 
 def main():
@@ -253,17 +294,20 @@ def main():
     group.add_argument("--disable", action="store_true")
     group.add_argument("--status", action="store_true")
     group.add_argument("--mark-reviewed", metavar="FINGERPRINT")
-    ap.add_argument("--cli", choices=("auto", "codex", "claude", "opencode"), default="auto")
+    ap.add_argument("--cli", choices=("auto", "codex", "claude", "opencode", "agy"), default="auto")
     ap.add_argument("--model")
     ap.add_argument("--effort")
     args = ap.parse_args()
 
     if not (args.enable or args.disable or args.status or args.mark_reviewed):
         raw = sys.stdin.read().strip()
+        inp = {}
         try:
-            hook(json.loads(raw) if raw else {})
+            inp = json.loads(raw) if raw else {}
+            hook(inp)
         except Exception as exc:  # never trap the session on a gate bug
-            _emit({"systemMessage": "ai-review stop gate error: %s" % exc})
+            _emit_allow(detect_host(inp) == "agy",
+                        "ai-review stop gate error: %s" % exc)
         return 0
 
     root, path, common = _repo(os.getcwd())

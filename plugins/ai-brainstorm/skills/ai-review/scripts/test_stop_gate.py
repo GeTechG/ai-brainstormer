@@ -4,11 +4,14 @@
 Standard library only (unittest). Run:  python3 test_stop_gate.py
 """
 
+import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -152,7 +155,104 @@ class JudgeCli(unittest.TestCase):
         self.assertEqual(sg.judge_cli(auto, {}), "codex")                 # Claude Code
         self.assertEqual(sg.judge_cli(auto, {"turn_id": "t"}), "claude")  # Codex
         self.assertEqual(sg.judge_cli(auto, {"host": "opencode"}), "codex")
+        self.assertEqual(sg.judge_cli(auto, {"conversationId": "c1", "hookEventName": "Stop"}), "codex")
         self.assertEqual(sg.judge_cli({"cli": "opencode"}, {"turn_id": "t"}), "opencode")
+        self.assertEqual(sg.judge_cli({"cli": "agy"}, {"turn_id": "t"}), "agy")
+        self.assertEqual(sg.judge_cli({"cli": "antigravity"}, {}), "agy")
+
+
+class AntigravityHook(unittest.TestCase):
+    def test_block_emits_continue_and_allow_emits_empty_object(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = lambda *a: subprocess.run(["git", "-C", root] + list(a),
+                                            check=True, capture_output=True)
+            run("init", "-q")
+            with open(os.path.join(root, "a.txt"), "w") as fh:
+                fh.write("1\n")
+            _, path, _ = sg._repo(root)
+            sg._save(path, {"enabled": True, "cli": "auto"})
+            orig = sg.run_judge
+            try:
+                sg.run_judge = lambda *a: {"ok": True, "verdict": "BLOCK: missing check"}
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    sg.hook({"conversationId": "c1", "hookEventName": "Stop",
+                             "terminationReason": "NO_TOOL_CALL",
+                             "workspacePaths": [root]})
+                out = json.loads(buf.getvalue().strip())
+                self.assertEqual(out["decision"], "continue")
+                self.assertIn("missing check", out["reason"])
+
+                # Same tree: already reviewed -> emits {} without re-running judge
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    sg.hook({"conversationId": "c1", "hookEventName": "Stop",
+                             "terminationReason": "NO_TOOL_CALL", "cwd": root})
+                self.assertEqual(json.loads(buf.getvalue().strip()), {})
+
+                # Modify tree and return ALLOW -> emits {}
+                with open(os.path.join(root, "a.txt"), "w") as fh:
+                    fh.write("2\n")
+                sg.run_judge = lambda *a: {"ok": True, "verdict": "ALLOW: clean"}
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    sg.hook({"conversationId": "c1", "hookEventName": "Stop",
+                             "terminationReason": "NO_TOOL_CALL", "cwd": root})
+                self.assertEqual(json.loads(buf.getvalue().strip()), {})
+            finally:
+                sg.run_judge = orig
+
+    def test_non_normal_termination_skips_judge(self):
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(["git", "-C", root, "init", "-q"], check=True, capture_output=True)
+            with open(os.path.join(root, "a.txt"), "w") as fh:
+                fh.write("1\n")
+            _, path, _ = sg._repo(root)
+            sg._save(path, {"enabled": True, "cli": "auto"})
+            calls = []
+            orig = sg.run_judge
+            sg.run_judge = lambda *a: calls.append(1)
+            try:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    sg.hook({"conversationId": "c1", "hookEventName": "Stop",
+                             "terminationReason": "USER_CANCELED", "cwd": root})
+                self.assertEqual(calls, [])
+                self.assertEqual(json.loads(buf.getvalue().strip()), {})
+            finally:
+                sg.run_judge = orig
+
+    def test_fail_open_warning_goes_to_stderr_not_stdout(self):
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(["git", "-C", root, "init", "-q"], check=True, capture_output=True)
+            with open(os.path.join(root, "a.txt"), "w") as fh:
+                fh.write("1\n")
+            _, path, _ = sg._repo(root)
+            sg._save(path, {"enabled": True, "cli": "auto"})
+            orig = sg.run_judge
+            sg.run_judge = lambda *a: {"ok": False, "error": "cli failed"}
+            try:
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    sg.hook({"conversationId": "c1", "hookEventName": "Stop",
+                             "terminationReason": "NO_TOOL_CALL", "cwd": root})
+                self.assertEqual(json.loads(out_buf.getvalue().strip()), {})
+                self.assertIn("cli failed", err_buf.getvalue())
+            finally:
+                sg.run_judge = orig
+
+    def test_run_judge_dispatches_to_run_agy(self):
+        seen = {}
+        orig = sg.rr.run_agy
+        sg.rr.run_agy = lambda agent, root, prompt, timeout: (
+            seen.setdefault("cli", agent["cli"]), {"ok": True, "verdict": "ALLOW: ok"}
+        )[1]
+        try:
+            res = sg.run_judge("/tmp", {"cli": "agy"}, "done")
+        finally:
+            sg.rr.run_agy = orig
+        self.assertEqual(seen["cli"], "agy")
+        self.assertTrue(res["ok"])
 
 
 if __name__ == "__main__":

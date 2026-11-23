@@ -304,5 +304,147 @@ class OutputSchema(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--output-schema") + 1], "/s.json")
 
 
+class AgyStreamParsing(unittest.TestCase):
+    CID = "bfb79ff5-1c44-40a3-822c-820567bcad71"
+
+    def test_single_turn_stream(self):
+        stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": self.CID,
+                        "init": {"model": "gemini-4-neon-high"}}),
+            json.dumps({"event": "step_update", "step_update": {
+                "conversation_id": self.CID, "step_index": 1,
+                "state": "ACTIVE", "step_type": "agent_response",
+                "text_delta": "Hello "}}),
+            json.dumps({"event": "step_update", "step_update": {
+                "conversation_id": self.CID, "step_index": 1,
+                "state": "DONE", "step_type": "agent_response",
+                "text_delta": "world\n"}}),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": self.CID, "status": "SUCCESS",
+                "response": "Hello world\n",
+                "usage": {"input_tokens": 1000, "output_tokens": 20,
+                          "thinking_tokens": 30, "cache_read_tokens": 500,
+                          "total_tokens": 1550}}}),
+        ])
+        obj, verdict, sid, usage = rr._parse_agy_stream(stream)
+        self.assertEqual(obj["status"], "SUCCESS")
+        self.assertEqual(verdict, "Hello world")
+        self.assertEqual(sid, self.CID)
+        self.assertEqual(rr._token_summary(usage), {
+            "input": 1000, "output": 50, "cache_read": 500,
+            "cache_creation": 0, "total": 1550,
+        })
+
+    def test_structured_output_preferred_over_concatenated_response(self):
+        # agy may concatenate earlier intermediate text with the JSON object in
+        # result.response; structured_output carries the schema-enforced object.
+        stream = json.dumps({"event": "result", "result": {
+            "conversation_id": self.CID, "status": "SUCCESS",
+            "response": '```json\n{"wrong": 1}\n```\n{"ok":true}\n',
+            "structured_output": {"ok": True},
+        }})
+        _, verdict, sid, _ = rr._parse_agy_stream(stream, want_structured=True)
+        self.assertEqual(sid, self.CID)
+        self.assertEqual(json.loads(verdict), {"ok": True})
+
+    def test_timeout_recovers_partial_deltas_and_conversation_id(self):
+        stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": self.CID}),
+            json.dumps({"event": "step_update", "step_update": {
+                "conversation_id": self.CID, "step_index": 1,
+                "state": "ACTIVE", "step_type": "agent_response",
+                "text_delta": "part 1 "}}),
+            json.dumps({"event": "step_update", "step_update": {
+                "conversation_id": self.CID, "step_index": 1,
+                "state": "ACTIVE", "step_type": "agent_response",
+                "text_delta": "part 2"}}),
+        ])
+        obj, verdict, sid, _ = rr._parse_agy_stream(stream)
+        self.assertIsNone(obj)
+        self.assertEqual(verdict, "part 1 part 2")
+        self.assertEqual(sid, self.CID)
+
+    def test_empty_or_garbage_stream(self):
+        self.assertEqual(rr._parse_agy_stream(""), (None, "", None, None))
+        self.assertEqual(rr._parse_agy_stream("warning: blah\nnot json\n"),
+                         (None, "", None, None))
+
+
+class AgyRunner(unittest.TestCase):
+    def test_flags_stdin_and_resume(self):
+        seen = {}
+        orig = rr._run
+        res_ev = json.dumps({"event": "result", "result": {
+            "conversation_id": "c-2", "status": "SUCCESS", "response": "OK",
+            "usage": {"input_tokens": 10, "output_tokens": 5,
+                      "thinking_tokens": 2, "cache_read_tokens": 3},
+        }})
+
+        def fake_run(cmd, cwd, stdin_text, timeout):
+            seen["cmd"] = cmd
+            seen["stdin"] = stdin_text
+            return 0, res_ev + "\n", "", 1.2, False
+
+        rr._run = fake_run
+        try:
+            res = rr.run_agy({
+                "name": "agy", "cli": "agy", "session_id": "c-1",
+                "model": "gemini-4-neon-high", "effort": "high",
+                "output_schema": "/s.json",
+            }, "/p", "hello prompt", 30)
+        finally:
+            rr._run = orig
+
+        cmd = seen["cmd"]
+        self.assertEqual(cmd[0], "agy")
+        self.assertEqual(cmd[cmd.index("--input-format") + 1], "stream-json")
+        self.assertEqual(cmd[cmd.index("--output-format") + 1], "stream-json")
+        self.assertEqual(cmd[cmd.index("--conversation") + 1], "c-1")
+        self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-4-neon-high")
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
+        self.assertEqual(cmd[cmd.index("--json-schema") + 1], "/s.json")
+        settings = json.loads(cmd[cmd.index("--settings") + 1])
+        self.assertIn("write_file(*)", settings["permissions"]["deny"])
+        self.assertIn("command(*)", settings["permissions"]["allow"])
+        self.assertEqual(json.loads(seen["stdin"]), {
+            "event": "user", "message": {"content": "hello prompt"},
+        })
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["session_id"], "c-2")
+        self.assertEqual(res["verdict"], "OK")
+        self.assertIsNone(res["cost_usd"])
+        self.assertEqual(res["tokens"], {
+            "input": 10, "output": 7, "cache_read": 3,
+            "cache_creation": 0, "total": 20,
+        })
+
+    def test_denied_actions_and_error_status(self):
+        orig = rr._run
+        denied_ev = json.dumps({"event": "result", "result": {
+            "conversation_id": "c-1", "status": "SUCCESS", "response": "",
+            "denied_actions": [{"action": "command", "display_name": "Bash"}],
+        }})
+        rr._run = lambda *a: (0, denied_ev + "\n", "", 0.5, False)
+        try:
+            res = rr.run_agy({"name": "agy", "cli": "agy"}, "/p", "x", 10)
+        finally:
+            rr._run = orig
+        self.assertFalse(res["ok"])
+        self.assertIn("denied_actions", res["error"])
+
+        err_ev = json.dumps({"event": "result", "result": {
+            "conversation_id": "", "status": "ERROR", "response": "",
+            "error": "auth failed",
+        }})
+        rr._run = lambda *a: (1, err_ev + "\n", "", 0.1, False)
+        try:
+            res = rr.run_agy({"name": "agy", "cli": "agy"}, "/p", "x", 10)
+        finally:
+            rr._run = orig
+        self.assertFalse(res["ok"])
+        self.assertIn("auth failed", res["error"])
+        self.assertFalse(rr._is_retryable(res))
+
+
 if __name__ == "__main__":
     unittest.main()

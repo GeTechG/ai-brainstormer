@@ -1,17 +1,17 @@
 # brainstormer
 
-Репозиторий-маркетплейс с плагином **`ai-brainstorm`** для Claude Code, Codex
-и opencode — многоагентный кросс-модельный инструментарий. В плагине **два
-скилла**:
+Репозиторий-маркетплейс с плагином **`ai-brainstorm`** для Claude Code, Codex,
+opencode и Antigravity — многоагентный кросс-модельный инструментарий. В плагине
+**два скилла**:
 
 - **`ai-brainstorm`** — мозговой штурм. Один **ведущий** (lead) пишет ответ, один
   или несколько **судей** (judges) состязательно его ревьюят раунд за раундом,
   пока не кончатся аргументы. На выходе — единый, закалённый критикой план.
 - **`ai-review`** — кросс-модельное ревью кода. **Судья** другой модели (Claude →
-  Codex по умолчанию, Codex → Claude, opencode → Codex/Claude) в чистой сессии
-  ревьюит твои незакоммиченные изменения, а ты — **ответчик**, запустивший
-  скилл, — чинишь или аргументированно оспариваешь каждое замечание раунд за
-  раундом, пока судья не скажет «чисто».
+  Codex по умолчанию, Codex → Claude, opencode / Antigravity → Codex/Claude) в
+  чистой сессии ревьюит твои незакоммиченные изменения, а ты — **ответчик**,
+  запустивший скилл, — чинишь или аргументированно оспариваешь каждое замечание
+  раунд за раундом, пока судья не скажет «чисто».
 
 ## Что внутри
 
@@ -23,10 +23,13 @@ brainstormer/                          ← общий корень маркет�
 │   └── marketplace.json               ← манифест маркетплейса
 ├── plugins/
 │   └── ai-brainstorm/
+│       ├── .antigravity-plugin/
+│       │   └── plugin.json            ← манифест плагина Antigravity
 │       ├── .codex-plugin/
 │       │   └── plugin.json            ← манифест плагина Codex
 │       ├── .claude-plugin/
 │       │   └── plugin.json            ← манифест плагина
+│       ├── hooks.json                 ← Stop-хук стоп-гейта ai-review для Antigravity (выключен по умолчанию)
 │       ├── hooks/
 │       │   └── hooks.json             ← Stop-хук стоп-гейта ai-review для Claude Code и Codex (выключен по умолчанию)
 │       ├── opencode/
@@ -37,7 +40,9 @@ brainstormer/                          ← общий корень маркет�
 │           │   ├── scripts/
 │           │   │   └── run_round.py   ← параллельный запуск CLI, сессии, таймауты
 │           │   └── references/
-│           │       └── prompt-templates.md
+│           │       ├── prompt-templates.md
+│           │       ├── runner.md
+│           │       └── symmetric-deliberation.md
 │           └── ai-review/
 │               ├── SKILL.md           ← рабочий процесс ответчика (использует тот же run_round.py)
 │               ├── scripts/
@@ -46,7 +51,10 @@ brainstormer/                          ← общий корень маркет�
 │                   ├── dual-diff-mode.md
 │                   ├── findings.schema.json ← JSON-схема ответа судьи (форсится CLI)
 │                   ├── full-codebase-mode.md
-│                   └── review-prompts.md
+│                   ├── lite-mode.md
+│                   ├── review-prompts.md
+│                   ├── runner-and-schema.md
+│                   └── stop-gate.md
 ├── install-opencode.sh                ← установка скиллов и плагина стоп-гейта в opencode
 └── README.md
 ```
@@ -56,20 +64,22 @@ brainstormer/                          ← общий корень маркет�
 
 ## Архитектура: кто где
 
-- **Скиллы `ai-brainstorm` и `ai-review` работают в Claude Code, Codex и
-  opencode.** Установившая плагин живая сессия управляет процессом.
-- **`claude`, `codex` и `opencode` — участники.** Скилл запускает их как
-  отдельные headless CLI-сессии (`claude -p`, `codex exec`, `opencode run`).
-  Их **не нужно** никуда «устанавливать» как плагин — нужно лишь, чтобы нужные
-  CLI были установлены и залогинены в системе.
+- **Скиллы `ai-brainstorm` и `ai-review` работают в Claude Code, Codex,
+  opencode и Antigravity.** Установившая плагин живая сессия управляет процессом.
+- **`claude`, `codex`, `opencode` и `agy` (Antigravity) — участники.** Скилл
+  запускает их как отдельные headless CLI-сессии (`claude -p`, `codex exec`,
+  `opencode run`, `agy -p`). Их **не нужно** никуда «устанавливать» как плагин —
+  нужно лишь, чтобы нужные CLI были установлены и залогинены в системе.
 - **Разница ролей.** В `ai-brainstorm` живая сессия — нейтральный оркестратор, а
   lead и судьи headless и read-only. В `ai-review` наоборот: живая сессия — это
   **ответчик**, который сам правит код и крутит цикл, а headless **судья** другой
   модели остаётся read-only и каждый раунд перечитывает живое дерево.
 - **Read-only участников обеспечивает раннер** по-разному per CLI: у `codex` —
-  наследование глобальных разрешений, у `claude` — отключённые инструменты
-  редактирования, у `opencode` — встроенный read-only агент `plan`; сверху —
-  git-guard после каждого раунда.
+  наследование глобальных разрешений (или принудительная песочница `read-only`
+  для судей `ai-review`), у `claude` — отключённые инструменты редактирования,
+  у `opencode` — встроенный read-only агент `plan`, у `agy` — сессионные
+  `--settings` с запретом `write_file(*)`; сверху — git-guard после каждого
+  раунда.
 
 ## Установка
 
@@ -142,7 +152,37 @@ codex plugin add ai-brainstorm@brainstormer
 сессию opencode и проверь: `opencode debug skill` должен показать
 `ai-brainstorm` и `ai-review`.
 
-### 4. CLI-участники
+### 4. Плагин в Antigravity
+
+В `plugins/ai-brainstorm/` лежит нативный манифест `.antigravity-plugin/plugin.json`
+и корневой `hooks.json` со `Stop`-хуком стоп-гейта `ai-review` (выключен по
+умолчанию). Установка через `agy`:
+
+Из локального пути:
+
+```bash
+agy plugin install /home/sergey/brainstormer/plugins/ai-brainstorm
+```
+
+Из GitHub:
+
+```bash
+agy plugin install https://github.com/GeTechG/ai-brainstormer/tree/master/plugins/ai-brainstorm
+```
+
+Либо для живой разработки (обновление через `git pull` без переустановки) —
+симлинк в `~/.gemini/config/plugins/ai-brainstorm`:
+
+```bash
+mkdir -p ~/.gemini/config/plugins
+ln -sfn /home/sergey/brainstormer/plugins/ai-brainstorm ~/.gemini/config/plugins/ai-brainstorm
+```
+
+Проверка: `agy plugin list` должен показать `ai-brainstorm`, а
+`agy plugin validate ./plugins/ai-brainstorm` — 2 скилла и 1 хук. После
+установки открой новую сессию Antigravity.
+
+### 5. CLI-участники
 
 Участники — это headless-вызовы CLI; нужны те, кого выберешь в штурм/ревью
 (минимум два разных для кросс-модельности). Каждый должен быть установлен и
@@ -152,14 +192,16 @@ codex plugin add ai-brainstorm@brainstormer
 claude --version     # Claude Code
 codex --version      # Codex; вход: codex login
 opencode --version   # opencode; вход: opencode auth login (или API-ключи провайдеров в env)
+agy --version        # Antigravity; проверка входа и списка моделей: agy models
 ```
 
-Скилл сам делает preflight-проверку всех трёх CLI перед запуском штурма
+Скилл сам делает preflight-проверку всех четырёх CLI перед запуском штурма
 (`python3 .../scripts/run_round.py --check`).
 
 ## Использование
 
-В любом проекте внутри Claude Code, Codex или opencode попроси штурм, например:
+В любом проекте внутри Claude Code, Codex, opencode или Antigravity попроси
+штурм, например:
 
 > «проведи мозговой штурм: <тема>»
 > «пусть claude и codex независимо обдумают X, а потом сведут к общему плану»
@@ -201,30 +243,35 @@ JSON по `findings.schema.json`, который форсит сам CLI (`--out
 прямо в чат, файла-результата нет. Для PR/ветки или серьёзного аудита — обычный
 (полный) режим выше.
 
-**Стоп-гейт (опционально; Claude Code, Codex, opencode).** «Включи review gate» —
-и перед каждым завершением хода, в котором менялся код, судья другой модели
-смотрит незакоммиченный дифф и может заблокировать остановку с причиной
-(`BLOCK:`), пока замечание не исправлено или не оспорено. Судья выбирается
-автоматически по хосту: из Claude Code — codex, из Codex — claude, из opencode —
-codex. В Claude Code и Codex это `Stop`-хук плагина (в Codex хук нужно один раз
-доверить в `/hooks`); в opencode — плагин `ai-review-stop-gate.js` (работает и с API плагинов v1, и
-с v2), который ставит `install-opencode.sh` и который превращает `BLOCK` в
-follow-up промпт. Включается
-на репозиторий (`stop_gate.py --enable|--disable|--status`), настройка хранится в
-`.git/` и действует и на все worktree этого репозитория. Ходы без изменений дерева бесплатны; сбой гейта не блокирует сессию.
+**Стоп-гейт (опционально; Claude Code, Codex, opencode, Antigravity).** «Включи
+review gate» — и перед каждым завершением хода, в котором менялся код, судья
+другой модели смотрит незакоммиченный дифф и может заблокировать остановку с
+причиной (`BLOCK:`), пока замечание не исправлено или не оспорено. Судья
+выбирается автоматически по хосту: из Claude Code — codex, из Codex — claude,
+из opencode или Antigravity — codex. В Claude Code и Codex это `Stop`-хук
+плагина из `hooks/hooks.json` (в Codex хук нужно один раз доверить в `/hooks`);
+в Antigravity — корневой `hooks.json` плагина (`Stop`-хук с `decision: "continue"`);
+в opencode — плагин `ai-review-stop-gate.js` (работает и с API плагинов v1, и с
+v2), который ставит `install-opencode.sh` и который превращает `BLOCK` в
+follow-up промпт. Включается на репозиторий
+(`stop_gate.py --enable|--disable|--status`), настройка хранится в `.git/` и
+действует и на все worktree этого репозитория. Ходы без изменений дерева
+бесплатны; сбой гейта не блокирует сессию.
 
 ## Замечания
 
 - Папки `brainstorms/` и `reviews/` создаются в том проекте, где идёт работа —
   это рантайм-вывод, в этот репозиторий они не входят (см. `.gitignore`).
-- Если раньше скилл стоял как персональный (`~/.claude/skills/ai-brainstorm/`
-  или `~/.config/opencode/skills/ai-brainstorm/` как копия), после установки
-  плагина/скрипта персональную копию лучше удалить, чтобы скилл не задваивался.
-  (Симлинк из `install-opencode.sh` дублирования не даёт — это и есть установка.)
+- Если раньше скилл стоял как персональный (`~/.claude/skills/ai-brainstorm/`,
+  `~/.gemini/config/skills/ai-brainstorm/` или `~/.config/opencode/skills/ai-brainstorm/`
+  как копия), после установки плагина/скрипта персональную копию лучше удалить,
+  чтобы скилл не задваивался. (Симлинк из `install-opencode.sh` дублирования не
+  даёт — это и есть установка.)
 
 ## Требования
 
 - Claude Code CLI (`claude`), залогинен
 - Codex CLI (`codex`), залогинен
 - opencode CLI (`opencode`), залогинен (опционально — только если участвует в штурме/ревью)
+- Antigravity CLI (`agy`), залогинен (опционально — только если участвует в штурме/ревью)
 - Python 3 (только стандартная библиотека — внешних зависимостей нет)
