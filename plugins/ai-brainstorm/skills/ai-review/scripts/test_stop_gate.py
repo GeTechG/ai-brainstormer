@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -54,6 +55,36 @@ class Fingerprint(unittest.TestCase):
 
 
 class HookState(unittest.TestCase):
+    def test_stop_review_limit_ends_continuation_and_resets_on_new_turn(self):
+        for host in ("codex", "claude"):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as root:
+                subprocess.run(["git", "init", "-q", root], check=True, capture_output=True)
+                _, path, _ = sg._repo(root)
+                sg._save(path, {"enabled": True, "cli": "auto"})
+                event = {"cwd": root, "session_id": "session-1"}
+                if host == "codex":
+                    event["turn_id"] = "turn-1"
+
+                def stop(edit, continued):
+                    with open(os.path.join(root, "a.txt"), "w") as fh:
+                        fh.write(edit)
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        sg.hook(dict(event, stop_hook_active=continued))
+                    return json.loads(output.getvalue() or "{}")
+
+                verdict = {"ok": True, "verdict": "BLOCK: needs a fix\na.txt:1 - example finding"}
+                with patch.object(sg, "run_judge", return_value=verdict) as judge:
+                    self.assertEqual(stop("first edit", False)["decision"], "block")
+                    self.assertEqual(stop("second edit", True)["decision"], "block")
+                    final = stop("third edit", True)
+                    self.assertNotIn("decision", final)
+                    self.assertIn("a.txt:1 - example finding", final["systemMessage"])
+                    self.assertEqual(stop("later edit from another hook", True), {})
+                    self.assertEqual(judge.call_count, 3)
+                    self.assertEqual(stop("first edit next turn", False)["decision"], "block")
+                    self.assertEqual(judge.call_count, 4)
+
     def test_failed_review_is_retried_valid_one_is_not(self):
         with tempfile.TemporaryDirectory() as root:
             run = lambda *a: subprocess.run(["git", "-C", root] + list(a),
@@ -156,9 +187,22 @@ class JudgeCli(unittest.TestCase):
         self.assertEqual(sg.judge_cli(auto, {"turn_id": "t"}), "claude")  # Codex
         self.assertEqual(sg.judge_cli(auto, {"host": "opencode"}), "codex")
         self.assertEqual(sg.judge_cli(auto, {"conversationId": "c1", "hookEventName": "Stop"}), "codex")
-        self.assertEqual(sg.judge_cli({"cli": "opencode"}, {"turn_id": "t"}), "opencode")
         self.assertEqual(sg.judge_cli({"cli": "agy"}, {"turn_id": "t"}), "agy")
         self.assertEqual(sg.judge_cli({"cli": "antigravity"}, {}), "agy")
+
+    def test_opencode_rejected_as_judge_cli(self):
+        proc = subprocess.run(
+            [sys.executable, sg.__file__, "--enable", "--cli", "opencode"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        with patch.object(sg.rr, "run_opencode") as run_opencode, \
+                patch.object(sg.rr, "run_codex") as run_codex:
+            res = sg.run_judge("/tmp", {"cli": "opencode"}, "done")
+        self.assertFalse(res["ok"])
+        self.assertIn("unsupported judge cli", res["error"])
+        run_opencode.assert_not_called()
+        run_codex.assert_not_called()
 
 
 class AntigravityHook(unittest.TestCase):

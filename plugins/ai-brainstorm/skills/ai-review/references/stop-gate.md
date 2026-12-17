@@ -39,7 +39,7 @@ serves all four hosts:
 
 - **Enable:**
   ```bash
-  python3 <skill-dir>/scripts/stop_gate.py --enable [--cli auto|codex|claude|opencode|agy] [--model M] [--effort E]
+  python3 <skill-dir>/scripts/stop_gate.py --enable [--cli auto|codex|claude|agy] [--model M] [--effort E]
   ```
   Default `auto` picks the other model family per host: Claude Code → `codex`,
   Codex → `claude`, opencode → `codex`, Antigravity → `codex`.
@@ -55,6 +55,10 @@ serves all four hosts:
   changing code, the next stop passes (no infinite loop). A tree counts as
   reviewed only after a valid ALLOW/BLOCK, so a failed judge run is retried on
   the next stop.
+- In Codex and Claude Code, the third blocking verdict in the same Stop
+  continuation chain surfaces the unresolved findings as a warning and lets
+  the turn end. A new turn starts a fresh count. Explicit reviews have their
+  own limits.
 - The judge is read-only (same `read_only` enforcement), fed the agent's last
   message as context when available, and answers `ALLOW:`/`BLOCK:` on its first
   line. Any gate failure (CLI missing, timeout, unparseable answer) **fails

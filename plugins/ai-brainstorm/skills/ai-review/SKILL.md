@@ -65,16 +65,18 @@ memory of your reasoning) so it reviews the *code*, not your rationalizations.
   full prior context of how the change was made, or none — either way you must
   **investigate the change yourself** before defending it, exactly as the judge
   will. You are the only one who writes to the project.
-- **Judge** = a headless CLI of a **different model**. Detect which host is
-  running this skill: if you are Claude, the default judge is **`codex`**; if you
-  are Codex, the default judge is **`claude`**; if you are opencode or
-  Antigravity, the default judge is **`codex`** (or `claude`). Offer another
-  available CLI as a same-family fallback, and disclose that its model diversity
-  is weaker. The judge is **read-only** (`codex` by its OS sandbox, forced to
-  `read-only` by the agent's `read_only: true` whatever `~/.codex/config.toml`
-  says; `claude` with editing tools disabled; `opencode` as its built-in
-  read-only `plan` agent; `agy` via session-only `--settings` denying
-  `write_file(*)`) and reviews the real working tree.
+- **Judge** = a headless CLI of a **different model** (`codex`, `claude`, or
+  `agy` — **never pick `opencode` as a judge**, even if `run_round.py --check`
+  reports it installed). Detect which host is running this skill: if you are
+  Claude, the default judge is **`codex`**; if you are Codex, the default judge
+  is **`claude`**; if you are opencode or Antigravity, the default judge is
+  **`codex`** (or `claude`). If the preferred judge is unavailable, offer
+  another supported judge CLI (`codex`, `claude`, or `agy`; same-family
+  fallback only when necessary, disclosing that its model diversity is weaker).
+  The judge is **read-only** (`codex` by its OS sandbox, forced to `read-only`
+  by the agent's `read_only: true` whatever `~/.codex/config.toml` says;
+  `claude` with editing tools disabled; `agy` via session-only `--settings`
+  denying `write_file(*)`) and reviews the real working tree.
 
 ## Invariants — do not break these
 
@@ -224,10 +226,14 @@ Tell the user what is happening between phases — a judge round takes minutes.
    branch — and `gh pr checkout` first for a GitHub PR), or explicit paths / a
    commit. Confirm it in one sentence. If the chosen scope is *empty* (no diff),
    say so and stop.
-2. **Pick the judge.** Choose the other model family by default: `codex` when
+2. **Pick the judge.** Choose from the supported judge CLIs (`codex`, `claude`,
+   `agy` — **never use `opencode` as a judge**, even if `run_round.py --check`
+   shows it installed). Pick the other model family by default: `codex` when
    hosted by Claude Code, `claude` when hosted by Codex, `codex` (or `claude`)
-   when hosted by opencode or Antigravity. If unavailable, offer a fresh
-   session of the host CLI and disclose the weaker model diversity.
+   when hosted by opencode or Antigravity. If the preferred judge is
+   unavailable, offer another supported CLI (`codex`, `claude`, or `agy`;
+   same-family fallback only when necessary, disclosing the weaker model
+   diversity).
    Leave `judge.model: null` and `judge.effort: null` unless the user
    explicitly asks to override them — see `references/runner-and-schema.md` for
    per-CLI model names, effort levels, and read-only enforcement.
@@ -383,7 +389,7 @@ python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --config /abs/.raw/rou
 
 Read `structured` (the schema-validated `{summary, findings, verdict, questions}`
 object — never parse judge prose outside lite mode), carry `session_id` into
-re-reviews, log `duration_seconds` and `cost_usd` (`claude`, `opencode`) /
+re-reviews, log `duration_seconds` and `cost_usd` (`claude`) /
 `tokens` (`codex`, `agy`), and always check `git_guard.mutated_tree`. Add
 `"response": {"action": "fixed|rebutted|deferred", "evidence": "...", "note": "..."}`
 per finding in `findings.json`.
@@ -412,6 +418,6 @@ branch scope or user asked).
   diff-only* in `references/review-prompts.md`.
 - **Stop-review gate (Claude Code, Codex, opencode, Antigravity):** opt-in
   per-repo gate (`stop_gate.py --enable|--disable|--status`, optional
-  `--cli auto|codex|claude|opencode|agy`) that reviews uncommitted changes
+  `--cli auto|codex|claude|agy`) that reviews uncommitted changes
   before every turn ends. **Read `references/stop-gate.md` before toggling or
   configuring the gate.**

@@ -38,11 +38,11 @@ who writes, and `git_guard.mutated_tree` is inspected every invocation.
 
 ## Reviewer pair
 
-Prefer two **different models** — default `codex` + `claude` (two families, two
-blind spots; `opencode` or `agy` may substitute either side, e.g. `codex` +
-`gemini-4-neon-high` via `agy`, or `codex` + `anthropic/claude-...` via
-`opencode`). If only one CLI is available, run two
-fresh sessions of it and tell the user the diversity is weaker. Findings ids
+Prefer two **different models** from the supported judge CLIs (`codex`,
+`claude`, `agy` — never `opencode`) — default `codex` + `claude` (two families,
+two blind spots; `agy` may substitute either side, e.g. `codex` +
+`gemini-4-neon-high` via `agy`). If only one supported CLI is available, run
+two fresh sessions of it and tell the user the diversity is weaker. Findings ids
 are prefixed per reviewer so they never collide:
 
 | name         | id prefix | cli (default) |

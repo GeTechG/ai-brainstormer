@@ -103,9 +103,9 @@ the merged ledger: no `open` blocker/important from **any** specialist.
 ## Full-codebase flow
 
 1. **Setup.** Settle the roster and (if needed) the area split; pick the judge
-   from the other model family (`codex` when hosted by Claude Code, `claude`
-   when hosted by Codex, `codex` or `claude` when hosted by opencode or
-   Antigravity);
+   from the supported CLIs (`codex`, `claude`, `agy` — never `opencode`) in the
+   other model family (`codex` when hosted by Claude Code, `claude` when hosted
+   by Codex, `codex` or `claude` when hosted by opencode or Antigravity);
    preflight (`run_round.py --check`). Invent a
    `slug`, create `reviews/<slug>/`, write `scope.md` (whole-codebase scope), the
    `specialists` `state.json`, an empty `findings.json`, and seed `review.md`.

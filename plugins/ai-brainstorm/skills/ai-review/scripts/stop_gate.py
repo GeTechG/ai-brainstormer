@@ -18,7 +18,7 @@ model family reviews the uncommitted change and either lets the stop through
 
 USAGE
   python3 stop_gate.py                 # hook mode: reads the Stop hook JSON on stdin
-  python3 stop_gate.py --enable [--cli auto|codex|claude|opencode|agy] [--model M] [--effort E]
+  python3 stop_gate.py --enable [--cli auto|codex|claude|agy] [--model M] [--effort E]
 
 `--cli auto` (default) picks the other model family per host: Claude Code ->
 codex, Codex -> claude, opencode -> codex, Antigravity -> codex.
@@ -33,7 +33,9 @@ only their own review state. A tree fingerprint is recorded as reviewed only
 after the judge returns a valid ALLOW/BLOCK (for opencode: only after the plugin
 delivered it, via --mark-reviewed), so an unchanged tree is never
 reviewed twice (bounding the block/answer loop) while a failed review is
-retried on the next stop. While a judge runs, an `in_flight` marker (expiring
+retried on the next stop. In Codex and Claude Code, the third blocking verdict
+in one Stop continuation chain reports the findings and lets the turn end.
+While a judge runs, an `in_flight` marker (expiring
 after the judge timeout) stops a nested `claude -p` judge from re-triggering
 the gate. Headless agents launched by run_round.py carry AI_REVIEW_JUDGE=1 and
 are never gated. Gate failures fail open with a visible warning.
@@ -55,7 +57,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 import run_round as rr  # noqa: E402
 
 SETTINGS_NAME = "ai-review-stop-gate.json"
-STATE_KEYS = ("last_fingerprint", "in_flight")  # per worktree; the rest is per repo
+STATE_KEYS = ("last_fingerprint", "in_flight", "stop_blocks")  # per worktree
+MAX_STOP_BLOCK_VERDICTS = 3
 JUDGE_TIMEOUT = 840  # stays under the hook's 900s timeout in hooks.json
 
 PROMPT = """You are a code-review JUDGE running as a stop-time gate: another model
@@ -186,13 +189,14 @@ def run_judge(root, cfg, last_message):
     cli = "agy" if agent["cli"] == "antigravity" else agent["cli"]
     if cli == "claude":
         return rr.run_claude(agent, root, prompt, JUDGE_TIMEOUT)
-    if cli == "opencode":
-        return rr.run_opencode(agent, root, prompt, JUDGE_TIMEOUT)
     if cli == "agy":
         return rr.run_agy(agent, root, prompt, JUDGE_TIMEOUT)
-    with tempfile.TemporaryDirectory() as tmp:
-        return rr.run_codex(agent, root, prompt, JUDGE_TIMEOUT,
-                            os.path.join(tmp, "last.txt"))
+    if cli == "codex":
+        with tempfile.TemporaryDirectory() as tmp:
+            return rr.run_codex(agent, root, prompt, JUDGE_TIMEOUT,
+                                os.path.join(tmp, "last.txt"))
+    return {"ok": False,
+            "error": "unsupported judge cli: %s (expected codex, claude, or agy)" % cli}
 
 
 def _emit(payload):
@@ -231,6 +235,15 @@ def hook(inp):
     if not cfg or not cfg.get("enabled"):
         _emit_allow(is_agy)
         return
+    session_id = inp.get("session_id") if host in ("codex", "claude") else None
+    if session_id:
+        stop_blocks = cfg.get("stop_blocks", {})
+        if inp.get("stop_hook_active") is False and session_id in stop_blocks:
+            del stop_blocks[session_id]
+            _save(path, cfg)
+        if stop_blocks.get(session_id, 0) >= MAX_STOP_BLOCK_VERDICTS:
+            _emit_allow(is_agy)
+            return  # another Stop hook may have continued after our warning
     if not (_git(root, "status", "--porcelain=v1", "--untracked-files=all") or "").strip():
         _emit_allow(is_agy)
         return  # clean tree: nothing to review
@@ -263,10 +276,18 @@ def hook(inp):
         return
     decision, reason = parse_answer(res.get("verdict"))
     deferred = (host == "opencode")
+    limit_reached = False
+    if decision == "block" and session_id:
+        stop_blocks = cfg.setdefault("stop_blocks", {})
+        stop_blocks[session_id] = stop_blocks.get(session_id, 0) + 1
+        limit_reached = stop_blocks[session_id] >= MAX_STOP_BLOCK_VERDICTS
     if decision is not None and cfg.get("enabled") and not deferred:
         cfg["last_fingerprint"] = fp  # only a valid decision marks the tree reviewed
         _save(path, cfg)
-    if decision == "block":
+    if limit_reached:
+        _emit_allow(is_agy, f"{name}: limit of {MAX_STOP_BLOCK_VERDICTS} blocking verdicts reached. "
+                    f"Stop allowed with unresolved findings:\n{reason}")
+    elif decision == "block":
         msg = ("%s found issues to fix (or rebut with evidence) before "
                "stopping:\n%s" % (name, reason))
         if is_agy:
@@ -294,7 +315,7 @@ def main():
     group.add_argument("--disable", action="store_true")
     group.add_argument("--status", action="store_true")
     group.add_argument("--mark-reviewed", metavar="FINGERPRINT")
-    ap.add_argument("--cli", choices=("auto", "codex", "claude", "opencode", "agy"), default="auto")
+    ap.add_argument("--cli", choices=("auto", "codex", "claude", "agy"), default="auto")
     ap.add_argument("--model")
     ap.add_argument("--effort")
     args = ap.parse_args()

@@ -9,7 +9,7 @@ needs through the `questions` field.
 matches `references/findings.schema.json`. Pass that file as the agent's
 `output_schema` in the round config: the runner hands it to the CLI
 (`claude --json-schema` / `codex --output-schema` / `agy --json-schema`,
-enforced by the CLI; appended to the prompt for opencode), validates the answer,
+enforced by the CLI), validates the answer,
 retries once in the same session on a mismatch, and returns the parsed object
 as `structured`. You read `structured` — never parse prose.
 

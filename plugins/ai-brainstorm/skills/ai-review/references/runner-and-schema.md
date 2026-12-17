@@ -9,8 +9,11 @@ effort, reading the findings schema, or handling edge cases.
 |---|---|---|---|---|
 | `claude` | `--model <m>`: `opus`, `sonnet`, `haiku`, `claude-haiku-4-5-20251001` | `--effort <e>`: `low\|medium\|high\|xhigh\|max` | `--disallowedTools Write,Edit,MultiEdit,NotebookEdit` (`Bash` stays enabled) | Normal Claude Code login (tiny paid probe; `--no-probe-claude` skips it for non-claude judges) |
 | `codex` | `-m <m>`: `gpt-5-codex` | `-c model_reasoning_effort=<e>`: `minimal\|low\|medium\|high` | `read_only: true` forces `sandbox_mode="read-only"` + `approval_policy="never"` (overrides `~/.codex/config.toml`) | `codex login` |
-| `opencode` | `-m <m>`: `provider/model` e.g. `anthropic/claude-haiku-4-5` (`opencode models`) | `--variant <e>`: provider-specific, e.g. `minimal\|low\|medium\|high\|max` | Built-in read-only `plan` agent (`Bash` stays enabled) | `opencode auth login` or provider API keys in env |
 | `agy` (Antigravity; alias `antigravity`) | `--model <m>`: `gemini-4-neon-high`, `gemini-3.8-flash-medium` (`agy models`) | `--effort <e>`: `low\|medium\|high\|xhigh\|max` | Session-only `--settings` denying `write_file(*)` while allowing `read_file(*)`, `command(*)`, `mcp(*)` | Antigravity login (checked free via `agy models`) |
+
+Supported judge CLIs in `ai-review` are `claude`, `codex`, and `agy`. Do
+**not** pick `opencode` as a judge even if `run_round.py --check` reports it
+installed (the shared runner still probes it for `ai-brainstorm`).
 
 **Model & effort policy:**
 - `judge.model: null` (default) uses that CLI's own default model. If the user
@@ -51,8 +54,8 @@ structured JSON.
   `git_guard` stays as the after-the-fact backstop.
 - `output_schema`: absolute path of `references/findings.schema.json` for every
   judge **except lite** (lite stays prose to save tokens). Enforced by CLI
-  (`claude --json-schema`, `codex --output-schema`, `agy --json-schema`;
-  `opencode` by prompt); runner validates, retries once in-session on mismatch,
+  (`claude --json-schema`, `codex --output-schema`, `agy --json-schema`);
+  runner validates, retries once in-session on mismatch,
   and returns the parsed object as `structured`.
 
 **Run it:**
@@ -62,8 +65,8 @@ python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --config /abs/.raw/rou
 
 **Result** (stdout JSON): same shape as `ai-brainstorm`, plus `structured` — the
 schema-validated findings object (lite: read prose `verdict` instead). Carry
-`session_id` into the next round; log `duration_seconds`, `cost_usd` (`claude`,
-`opencode`) / `tokens` (`codex`, `agy`). Always inspect
+`session_id` into the next round; log `duration_seconds`, `cost_usd` (`claude`)
+/ `tokens` (`codex`, `agy`). Always inspect
 `git_guard.mutated_tree`. If `ok` is false, inspect `error`, `attempts`, and
 `.raw/round-N-judge.attemptK.*.log`. If `error` is "answer does not match
 output_schema", the runner's in-session retry also failed — re-run the round
@@ -115,8 +118,9 @@ scrutiny).
 - **No changes to review.** If the scope's diff is empty (`git diff HEAD` +
   untracked for uncommitted; `git diff <base>...HEAD` for a branch), say so and
   stop. For a branch, an empty diff usually means a wrong base.
-- **Judge CLI unavailable.** Offer a fresh judge of another installed CLI (same
-  family if needed, weaker check) and note the tradeoff.
+- **Judge CLI unavailable.** Offer a fresh judge from the other supported CLIs
+  (`claude`, `codex`, `agy` — never `opencode`; same family if needed, weaker
+  check) and note the tradeoff.
 - **The judge mutates the tree.** If `git_guard.mutated_tree` is true, stop and
   report — the read-only guarantee was violated.
 - **The judge rubber-stamps.** A round-1 "looks fine, CLEAN" with no findings on

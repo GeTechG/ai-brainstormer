@@ -42,9 +42,8 @@ the full review's paperwork removed.
 
 - **Use a cheap/fast judge model.** Set `model` in the config to a small model:
   for a `claude` judge, `"model": "claude-haiku-4-5-20251001"`; for `codex`, pass
-  a faster model via `model`; for an `opencode` judge, a small `provider/model`
-  pair (e.g. `anthropic/claude-haiku-4-5`); for an `agy` judge, a fast model
-  like `gemini-3.8-flash-medium`. When `codex` or `agy` is selected, its
+  a faster model via `model`; for an `agy` judge, a fast model like
+  `gemini-3.8-flash-medium`. When `codex` or `agy` is selected, its
   default model (`model: null`) is fine too — neither reports dollar cost, just
   tokens. Leave `effort` unset (the CLI default, e.g. codex `medium`, reviews
   best); only lower it if the user explicitly wants the cheapest possible pass
@@ -66,9 +65,9 @@ the full review's paperwork removed.
    delete.)
 1. **Confirm in one line** what is under review (uncommitted changes) and the
    judge. Use the other model family by default (`codex` from Claude Code,
-   `claude` from Codex, `codex` or `claude` from opencode or Antigravity); if
-   it is unavailable, offer a fresh same-family judge and disclose the weaker
-   diversity.
+   `claude` from Codex, `codex` or `claude` from opencode or Antigravity; never
+   pick `opencode` as a judge); if it is unavailable, offer another supported
+   judge CLI (`codex`, `claude`, or `agy`) and disclose any weaker diversity.
    If `git diff HEAD` is empty *and* there are no untracked files, say so and
    stop.
 2. **Read your own diff** (`git diff HEAD`, `git status`) — briefly; you still
