@@ -1,8 +1,8 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "ai-brainstorm",
-  "version": "1.13.0",
-  "description": "Multi-agent cross-model tooling for Claude Code, Codex, opencode, and Antigravity. Two skills: `ai-brainstorm` runs an adversarial lead + judges debate that produces one battle-tested plan; `ai-review` has a different-model judge review your changes round by round while you fix or rebut its findings, until the change is clean — plus a full-codebase mode that fans cross-model judge specialists across the whole project, and a dual diff-only mode for critical slices: two independent clean-context reviewers of the frozen diff, where verdict divergence is itself a signal — plus an opt-in stop-review gate hook.",
+  "version": "1.14.0",
+  "description": "Cross-model brainstorming, joint research with source checks, and independent code review for Claude Code, Codex, opencode, and Antigravity.",
   "author": {
     "name": "sergey"
   },
@@ -18,6 +18,7 @@
     "review",
     "code-review",
     "cross-model",
-    "consensus"
+    "consensus",
+    "research"
   ]
 }

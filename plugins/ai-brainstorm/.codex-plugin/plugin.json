@@ -1,7 +1,7 @@
 {
   "name": "ai-brainstorm",
-  "version": "1.13.0",
-  "description": "Multi-agent cross-model brainstorming and adversarial code review for Claude Code, Codex, opencode, and Antigravity.",
+  "version": "1.14.0",
+  "description": "Cross-model brainstorming, joint research with source checks, and independent code review for Claude Code, Codex, opencode, and Antigravity.",
   "author": {
     "name": "sergey",
     "email": "sergey2003.25.9@gmail.com",
@@ -19,14 +19,15 @@
     "antigravity",
     "agy",
     "code-review",
-    "cross-model"
+    "cross-model",
+    "research"
   ],
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json",
   "interface": {
     "displayName": "AI Brainstorm",
     "shortDescription": "Cross-model brainstorming and code review.",
-    "longDescription": "Run structured cross-model debates between Claude, Codex, opencode, and Antigravity agents, or have a different model review code until the important findings are resolved.",
+    "longDescription": "Compare independent proposals, verify research against primary sources, or run code reviews with evidence-based fixes and rechecks.",
     "developerName": "sergey",
     "category": "Productivity",
     "capabilities": [

@@ -19,7 +19,8 @@ Why a script and not raw Bash from the orchestrator:
 USAGE
   python3 run_round.py --config <round-config.json>   # run a round
   python3 run_round.py --check                        # preflight CLIs + auth
-  python3 run_round.py --check --no-probe-claude      # skip paid claude probe
+  python3 run_round.py --check --cli claude --cli codex  # just these CLIs
+  python3 run_round.py --check --probe-claude         # opt in to paid test
 
 ROUND CONFIG JSON
 {
@@ -54,13 +55,11 @@ ROUND CONFIG JSON
                                session on mismatch, and returned parsed as
                                `structured`.
   - model null/absent       -> the CLI's default model
-  - effort null/absent      -> the CLI's default reasoning effort; else the
-                               reasoning-effort level (claude and agy:
-                               low|medium|high|xhigh|max via --effort; codex:
-                               minimal|low|medium|high via -c
-                               model_reasoning_effort=...; opencode: a
-                               provider-specific --variant level, e.g.
-                               minimal|low|medium|high|max)
+  - effort null/absent      -> CLI default, otherwise model-dependent
+  - ledger                  -> objections, responses, deliberation, stance or
+                               null for prose. Omit for legacy autodetection.
+  - required_ids            -> previously open ids required in this finding,
+                               objection or response array
 
 RESULT JSON (printed to stdout)
 {
@@ -95,9 +94,11 @@ Standard library only; no dependencies.
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -203,6 +204,8 @@ def _schema_errors(value, schema, path="$"):
     if "enum" in schema and value not in schema["enum"]:
         return "%s: %r not in %s" % (path, value, schema["enum"])
     if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, float) and not math.isfinite(value):
+            return "%s: not a finite number" % path
         if "minimum" in schema and value < schema["minimum"]:
             return "%s: below minimum %s" % (path, schema["minimum"])
         if "maximum" in schema and value > schema["maximum"]:
@@ -229,7 +232,44 @@ def _schema_errors(value, schema, path="$"):
     return None
 
 
-def _parse_structured(verdict, schema):
+def _check_ids(items, required_ids):
+    seen = set()
+    for item in items:
+        ident = item.get("id")
+        if not isinstance(ident, str) or not ident.strip() or ident in seen:
+            return "empty or duplicate id: %r" % ident
+        seen.add(ident)
+    missing = set(required_ids) - seen
+    if missing:
+        return "missing prior ids: " + ", ".join(sorted(missing))
+
+
+def _check_findings(obj, required_ids):
+    items = obj["findings"]
+    # Missing coverage cannot close prior issues. Keep those ids in the
+    # respondent's ledger without asking a blocked judge to fabricate them.
+    error = _check_ids(items, () if obj["verdict"] == "INCOMPLETE" else required_ids)
+    if error:
+        return error
+    blocking = False
+    for item in items:
+        for key in ("file", "line", "claim", "evidence"):
+            if not item[key].strip():
+                return "%s: empty %s" % (item["id"], key)
+        if not item["pre_existing"] and item["severity"] in ("important", "blocker"):
+            if item["status"] == "acknowledged":
+                return "%s: acknowledged cannot close a material issue" % item["id"]
+            blocking |= item["status"] == "open"
+    if not obj["summary"].strip():
+        return "summary must identify coverage or missing inputs"
+    if obj["verdict"] == "INCOMPLETE":
+        return None
+    expected = "CHANGES_REQUESTED" if blocking else "CLEAN"
+    if obj["verdict"] != expected:
+        return "verdict inconsistent with open in-scope findings, expected " + expected
+
+
+def _parse_structured(verdict, schema, required_ids=()):
     """Return (obj, error): the answer parsed and checked against schema.
 
     Accepts a bare JSON answer (what --json-schema/--output-schema produce) or,
@@ -247,28 +287,22 @@ def _parse_structured(verdict, schema):
     error = None
     for obj in candidates:
         error = _schema_errors(obj, schema)
+        if not error and schema.get("title") == "ai-review findings":
+            error = _check_findings(obj, required_ids)
         if error is None:
             return obj, None
     return None, error
 
 
 def _schema_retry_prompt(previous_verdict, validation_error, schema):
-    return """READ-ONLY: do not modify, create, or delete files.
-
-Your previous answer could not be used because it does not match the required JSON schema.
-
-Validation error: %s
-
-Return ONLY the corrected JSON object - no prose, no code fences - keeping the substantive content. Schema:
-
+    return """Read only. Do not use tools. Correct this validation error: %s
+<previous_answer>
 %s
-
-Previous answer:
-
---- BEGIN PREVIOUS ANSWER ---
+</previous_answer>
+Return only JSON matching the schema. Preserve evidence and outstanding
+issues. Report incomplete coverage when necessary.
 %s
---- END PREVIOUS ANSWER ---
-""" % (validation_error, json.dumps(schema, indent=2), previous_verdict)
+""" % (validation_error, previous_verdict, json.dumps(schema, separators=(",", ":")))
 
 
 # Composite ledger used by the symmetric_deliberation mode. Unlike the
@@ -284,29 +318,45 @@ _DELIBERATION_SCHEMAS = {
 
 
 def _expected_ledger_kind(prompt_text):
-    # Symmetric-deliberation mode emits one composite ledger (options/claims/
-    # positions). Detect it first — it is a distinct heading from the
-    # adversarial-review objection/response ledgers.
-    if (prompt_text.rfind("## Deliberation ledger") >= 0
-            or '"claims": [' in prompt_text):
-        return "deliberation"
-    response_pos = prompt_text.rfind("## Objection ledger response")
-    objection_pos = prompt_text.rfind("## Objection ledger")
-    if response_pos >= 0 or objection_pos >= 0:
-        if response_pos >= objection_pos:
-            return "responses"
-        return "objections"
-    response_pos = prompt_text.rfind('"responses": [')
-    objection_pos = prompt_text.rfind('"objections": [')
-    if response_pos >= 0 or objection_pos >= 0:
-        if response_pos >= objection_pos:
-            return "responses"
-        return "objections"
-    if '"responses": [' in prompt_text:
-        return "responses"
-    if '"objections": [' in prompt_text:
-        return "objections"
+    # Compatibility for configs predating the explicit ledger field. An input
+    # ledger may contain "claims" even on a final stance turn.
+    headings = {"## Deliberation ledger": "deliberation",
+                "## Objection ledger": "objections",
+                "## Objection ledger response": "responses",
+                "## FINAL STANCE": "stance"}
+    for line in reversed(prompt_text.splitlines()):
+        title = line.split(" {#", 1)[0].strip()
+        if title in headings:
+            return headings[title]
+    for key in ("claims", "responses", "objections"):
+        if '"%s": [' % key in prompt_text:
+            return "deliberation" if key == "claims" else key
     return None
+
+
+def _nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_stance(verdict):
+    for obj in _fenced_json_objects(verdict):
+        if not isinstance(obj, dict) or "recommended_option" not in obj:
+            continue
+        for key in ("agent", "recommended_option"):
+            if not _nonempty(obj.get(key)):
+                return "missing stance " + key
+        for key in ("supporting_claims", "cross_side_claims", "dissents_from", "unresolved_at_close"):
+            ids = obj.get(key)
+            if not isinstance(ids, list) or not all(map(_nonempty, ids)):
+                return "expected an array of ids for " + key
+        if not isinstance(obj.get("is_synthesis"), bool):
+            return "missing boolean is_synthesis"
+        if obj["is_synthesis"] and len(set(obj["cross_side_claims"])) < 2:
+            return "synthesis needs distinct accepted claims from multiple sides"
+        if not obj["supporting_claims"] and not obj["unresolved_at_close"]:
+            return "cite supporting or unresolved claims"
+        return None
+    return "missing fenced JSON final stance"
 
 
 def _validate_deliberation_block(verdict):
@@ -333,15 +383,32 @@ def _validate_deliberation_block(verdict):
                 missing = [k for k in required if k not in item]
                 if missing:
                     return "%s[%d] missing %s" % (key, idx, ", ".join(missing))
+            if key != "positions":
+                error = _check_ids(value, ())
+                if error:
+                    return error
+        for claim in obj["claims"]:
+            if not isinstance(claim["decision_critical"], bool) or not isinstance(claim["challenged_by"], list):
+                return "invalid decision_critical or challenged_by"
+            status = claim["status"]
+            if status not in ("open", "accepted", "rejected", "unresolved"):
+                return "invalid claim status"
+            if status == "accepted" and claim["challenged_by"]:
+                return "cannot accept an outstanding challenge"
+            if (claim["decision_critical"] and status in ("accepted", "rejected")
+                    and not _nonempty(claim["resolution_evidence"])):
+                return "critical resolution needs evidence"
         return None
     return ("missing fenced JSON block with top-level `options`, `claims`, and "
             "`positions` arrays")
 
 
-def _validate_ledger_block(verdict, expected):
+def _validate_ledger_block(verdict, expected, required_ids=()):
     """Return None when the expected fenced JSON ledger block is valid."""
     if not expected:
         return None
+    if expected == "stance":
+        return _validate_stance(verdict)
     if expected == "deliberation":
         return _validate_deliberation_block(verdict)
     required = ("id", "claim", "required_evidence", "severity", "status")
@@ -359,85 +426,47 @@ def _validate_ledger_block(verdict, expected):
             if missing:
                 return "%s[%d] missing %s" % (
                     expected, idx, ", ".join(missing))
-        return None
+            if not all(_nonempty(item[key]) for key in required):
+                return "empty or non-string field in %s[%d]" % (expected, idx)
+            if expected == "responses":
+                if item["response"] not in ("conceded", "rebutted"):
+                    return "invalid response"
+            else:
+                if item["status"] not in ("open", "closed") or item["severity"] not in ("high", "medium", "low"):
+                    return "invalid objection status or severity"
+                if item["status"] == "closed" and not all(
+                        _nonempty(item.get(k)) for k in ("closed_by", "closure_evidence")):
+                    return "closed objection needs closed_by and closure_evidence"
+        return _check_ids(value, required_ids)
     return "missing fenced JSON block with top-level `%s` array" % expected
 
 
 def _ledger_retry_prompt(previous_verdict, validation_error, expected):
-    if expected == "deliberation":
-        schema = """```json
-{
-  "options": [
-    {"id": "OPT-A", "summary": "One concrete direction the project could take.", "proposed_by": "claude"}
-  ],
-  "claims": [
-    {
-      "id": "C1",
-      "claim": "A decision-relevant assertion.",
-      "supports": "OPT-A",
-      "decision_critical": true,
-      "evidence": "Concrete file/line/command/measurement evidence.",
-      "challenged_by": [],
-      "status": "open|accepted|rejected|unresolved",
-      "resolution_evidence": null
-    }
-  ],
-  "positions": [
-    {
-      "agent": "claude",
-      "current_option": "OPT-A",
-      "changed_from": null,
-      "change_evidence": null,
-      "suspect_flip": false
-    }
-  ]
-}
-```"""
-    elif expected == "responses":
-        schema = """```json
-{
-  "responses": [
-    {
-      "id": "J1-O1",
-      "response": "conceded|rebutted",
-      "evidence": "Concrete file/line/command/section evidence.",
-      "answer_change": "What changed, or why no change is needed."
-    }
-  ]
-}
-```"""
-    else:
-        schema = """```json
-{
-  "objections": [
-    {
-      "id": "J1-O1",
-      "claim": "Specific lead claim or omission being challenged.",
-      "required_evidence": "What would close this objection.",
-      "severity": "high|medium|low",
-      "status": "open|closed",
-      "closed_by": null,
-      "closure_evidence": null
-    }
-  ]
-}
-```"""
-    return """READ-ONLY: do not modify, create, or delete files. Do not read `brainstorms/`. Stay inside the project.
-
-Your previous answer could not be used by the orchestrator because its machine-readable objection ledger was invalid.
-
+    example = {
+        "deliberation": """{"options":[{"id":"P1-A","summary":"Direction","proposed_by":"P1"}],
+"claims":[{"id":"P1-C1","claim":"Assertion","supports":"P1-A","decision_critical":true,
+"evidence":"Observation","challenged_by":[],"status":"open","resolution_evidence":null}],
+"positions":[{"agent":"P1","current_option":"P1-A","changed_from":null,
+"change_evidence":null,"suspect_flip":false}]}""",
+        "stance": """{"agent":"P1","recommended_option":"P1-A","supporting_claims":["P1-C1"],
+"is_synthesis":false,"cross_side_claims":[],"dissents_from":[],"unresolved_at_close":[]}""",
+        "responses": """{"responses":[{"id":"J1-O1","response":"rebutted",
+"evidence":"Check and result","answer_change":"Reason to keep the answer"}]}""",
+        "objections": """{"objections":[{"id":"J1-O1","claim":"Contested claim",
+"required_evidence":"Decisive check","severity":"high","status":"open",
+"closed_by":null,"closure_evidence":null}]}""",
+    }[expected]
+    return """Read only. Do not use tools. Preserve your substantive answer.
 Validation error: %s
-
-Return a corrected answer now. Keep the substantive content, but include exactly one fenced JSON block matching this schema:
-
+<previous_answer>
 %s
-
-Previous answer:
-
---- BEGIN PREVIOUS ANSWER ---
+</previous_answer>
+Return the corrected answer with one fenced JSON block. Follow the example
+shape with your actual ids and values. Leave unsupported closures open.
+```json
 %s
---- END PREVIOUS ANSWER ---
-""" % (validation_error, schema, previous_verdict)
+```
+""" % (validation_error, previous_verdict, example)
 
 
 # --------------------------------------------------------------------------
@@ -525,12 +554,8 @@ def _parse_claude_stream(stdout):
 def run_claude(agent, project_dir, prompt_text, timeout):
     """Run the Claude Code CLI headless, with file-editing tools disabled.
 
-    The Claude CLI exposes no OS-level read-only sandbox flag, so the agent
-    runs in bypassPermissions mode (so a headless run never hangs on a
-    permission prompt) with the Write/Edit/NotebookEdit tools denied - it can
-    investigate the project freely but cannot modify files via its editing
-    tools (`Bash` remains for read-only use; this is not an OS sandbox like
-    codex's).
+    dontAsk denies actions which require interactive permission. Normal
+    read-only commands remain available. This is not an OS sandbox.
 
     Plan mode is deliberately NOT used: in headless mode it diverts the agent's
     answer into a separate plan file and returns only a short pointer, which
@@ -543,8 +568,8 @@ def run_claude(agent, project_dir, prompt_text, timeout):
         # `--verbose`; it streams the same JSONL events the parser already reads.
         "--verbose",
         "--include-partial-messages",
-        "--permission-mode", "bypassPermissions",
-        "--disallowedTools", "Write,Edit,MultiEdit,NotebookEdit",
+        "--permission-mode", "dontAsk",
+        "--disallowedTools", "Write,Edit,MultiEdit,NotebookEdit,Agent,Task",
     ]
     if agent.get("session_id"):
         cmd += ["--resume", agent["session_id"]]
@@ -554,18 +579,19 @@ def run_claude(agent, project_dir, prompt_text, timeout):
         # claude reasoning effort: low|medium|high|xhigh|max
         cmd += ["--effort", agent["effort"]]
     if agent.get("_schema_text"):
-        # the result event's `result` then holds the schema-valid JSON string
         cmd += ["--json-schema", agent["_schema_text"]]
 
     code, out, err, secs, timed_out = _run(cmd, project_dir, prompt_text, timeout)
 
     obj, verdict, session_id, usage, cost_usd = _parse_claude_stream(out)
-    if obj is None and not verdict:
-        tail = (err or out)[-600:].strip()
+    if agent.get("_schema_text") and obj and obj.get("structured_output") is not None:
+        data = obj["structured_output"]
+        verdict = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+    if not timed_out and (obj is None or code != 0):
+        tail = str(err or (obj or {}).get("result") or out)[-600:].strip()
         return _result(agent, code, secs, timed_out, out, err, ok=False,
-                       verdict="", session_id=agent.get("session_id"),
-                       cost_usd=None,
-                       error="could not parse claude stream-json output. tail: " + tail)
+                       verdict=verdict, session_id=session_id or agent.get("session_id"),
+                       cost_usd=cost_usd, error="claude failed or incomplete: " + tail)
 
     is_error = bool(obj and obj.get("is_error"))
     if obj and obj.get("subtype") not in (None, "success"):
@@ -577,7 +603,8 @@ def run_claude(agent, project_dir, prompt_text, timeout):
     elif timed_out:
         error = "timed out after %ds" % timeout
     elif is_error:
-        error = "claude reported error (subtype=%s)" % (obj or {}).get("subtype")
+        error = "claude reported error (subtype=%s): %s" % (
+            obj.get("subtype"), str(obj.get("result") or err)[-600:].strip())
     elif not verdict:
         error = "claude returned an empty result"
     res = _result(agent, code, secs, timed_out, out, err, ok=ok,
@@ -620,7 +647,7 @@ def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
     if agent.get("model"):
         cmd += ["-m", agent["model"]]
     if agent.get("effort"):
-        # codex reasoning effort: minimal|low|medium|high (none for gpt-5.5)
+        # -c also works on versions predating --effort.
         cmd += ["-c", "model_reasoning_effort=%s" % agent["effort"]]
     if agent.get("read_only"):
         # Hard OS sandbox for judges, regardless of the user's global
@@ -640,6 +667,8 @@ def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
     session_id = agent.get("session_id")
     usage = None
     last_agent_msg = ""
+    completed = False
+    failure = None
     for ev in _iter_json_lines(out):
         if ev.get("thread_id"):
             session_id = ev["thread_id"]
@@ -649,7 +678,10 @@ def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
             item = ev.get("item", {})
             if item.get("type") == "agent_message" and item.get("text"):
                 last_agent_msg = item["text"]
+        if ev.get("type") == "turn.failed":
+            failure = str(ev.get("error") or "turn.failed")
         if ev.get("type") == "turn.completed":
+            completed = True
             usage = ev.get("usage")
 
     verdict = ""
@@ -658,15 +690,17 @@ def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
             verdict = fh.read().strip()
     except Exception:
         pass
-    if not verdict:
+    if not verdict and (completed or timed_out):
         verdict = last_agent_msg.strip()
 
-    ok = bool(verdict) and not timed_out
+    ok = bool(verdict) and not timed_out and not failure and code == 0
     error = None
     if timed_out and not verdict:
         error = "timed out after %ds (no answer recovered)" % timeout
     elif timed_out:
         error = "timed out after %ds (partial answer recovered)" % timeout
+    elif failure or code != 0:
+        error = "codex failed: " + (failure or err or out)[-600:].strip()
     elif not verdict:
         tail = (err or out)[-600:].strip()
         error = "codex produced no agent message. tail: " + tail
@@ -746,31 +780,43 @@ def run_opencode(agent, project_dir, prompt_text, timeout):
     Read-only guarantee: the built-in `plan` agent denies file-editing tools
     (`Bash` stays available for read-only use, like the claude runner - this is
     not an OS sandbox like codex's). The prompt instructions and the post-run
-    git guard are the backstops. `--variant` is opencode's reasoning-effort
-    override (provider-specific level, e.g. minimal|low|medium|high|max).
+    git guard are the backstops. Effort levels are provider-specific.
     """
     cmd = ["opencode", "run", "--format", "json", "--agent", "plan"]
     if agent.get("session_id"):
         # resume keeps the original session's working directory.
         cmd += ["-s", agent["session_id"]]
-    if agent.get("model"):
-        # opencode model format: provider/model, e.g. anthropic/claude-opus-4-8
-        cmd += ["-m", agent["model"]]
-    if agent.get("effort"):
-        cmd += ["--variant", agent["effort"]]
+    model = agent.get("model")
+    effort = agent.get("effort")
+    if effort:
+        # OpenCode v2 moved --variant into the model selector. Probe only
+        # when overriding effort, so default turns need no extra process.
+        help_result = subprocess.run(["opencode", "run", "--help"], cwd=project_dir,
+                                     capture_output=True, text=True, timeout=20)
+        help_text = help_result.stdout + help_result.stderr
+        if "#variant" in help_text and "--variant" not in help_text:
+            if not model:
+                return _result(agent, -1, 0, False, "", "", ok=False, verdict="",
+                               session_id=agent.get("session_id"), cost_usd=None,
+                               error="opencode needs an explicit provider/model to set effort")
+            model = model.split("#", 1)[0] + "#" + effort
+        else:
+            cmd += ["--variant", effort]
+    if model:
+        cmd += ["-m", model]
 
     code, out, err, secs, timed_out = _run(cmd, project_dir, prompt_text, timeout)
 
     verdict, session_id, tokens, cost_usd = _parse_opencode_stream(out)
-    ok = bool(verdict) and not timed_out
+    ok = bool(verdict) and not timed_out and code == 0
     error = None
     if timed_out and not verdict:
         error = "timed out after %ds (no answer recovered)" % timeout
     elif timed_out:
         error = "timed out after %ds (partial answer recovered)" % timeout
-    elif not verdict:
+    elif not ok:
         tail = (err or out)[-600:].strip()
-        error = "opencode produced no assistant text. tail: " + tail
+        error = "opencode failed or returned no assistant text. tail: " + tail
     return _result(agent, code, secs, timed_out, out, err, ok=ok,
                    verdict=verdict,
                    session_id=session_id or agent.get("session_id"),
@@ -910,12 +956,14 @@ def run_agy(agent, project_dir, prompt_text, timeout):
 
     status = (obj or {}).get("status")
     is_error = bool(obj and (status not in (None, "SUCCESS") or obj.get("error")))
-    ok = (not is_error) and bool(verdict) and not timed_out
+    ok = bool(obj) and code == 0 and not is_error and bool(verdict) and not timed_out
     error = None
     if timed_out and verdict:
         error = "timed out after %ds (partial answer recovered)" % timeout
     elif timed_out:
         error = "timed out after %ds" % timeout
+    elif not obj or (code != 0 and not is_error):
+        error = "agy failed or incomplete: " + (err or out)[-600:].strip()
     elif is_error:
         detail = (obj or {}).get("error") or ("status=%s" % status)
         error = "agy reported error: %s" % detail
@@ -999,7 +1047,7 @@ def _is_retryable(res):
     NOT - they will fail identically until the user logs in, so retrying just
     burns time and money.
     """
-    if res["ok"] or res["timed_out"]:
+    if res["ok"] or res["timed_out"] or res.get("exit_code") == -1:
         return False
     err = (res.get("error") or "").lower()
     if not err:
@@ -1043,6 +1091,19 @@ def run_agent(agent, cfg):
                             "(no prose, no code fences) matching this JSON "
                             "Schema:\n\n" + schema_text)
 
+    required_ids = agent.get("required_ids", [])
+    expected_ledger = agent["ledger"] if "ledger" in agent else _expected_ledger_kind(prompt_text)
+    if not isinstance(required_ids, list) or not all(map(_nonempty, required_ids)):
+        return _result(agent, -1, 0, False, "", "", ok=False, verdict="",
+                       session_id=agent.get("session_id"), cost_usd=None,
+                       error="required_ids must be an array of nonempty strings")
+    if schema is not None:
+        expected_ledger = None
+    if expected_ledger not in (None, "stance", "deliberation", "objections", "responses"):
+        return _result(agent, -1, 0, False, "", "", ok=False, verdict="",
+                       session_id=agent.get("session_id"), cost_usd=None,
+                       error="unknown ledger: %s" % expected_ledger)
+
     cli = "agy" if agent["cli"] == "antigravity" else agent["cli"]
     sys.stderr.write("  [%s] starting (%s)...\n" % (agent["name"], cli))
     sys.stderr.flush()
@@ -1059,6 +1120,15 @@ def run_agent(agent, cfg):
         return res
 
     def _invoke(prompt_override=None, agent_override=None):
+        try:
+            return _dispatch(prompt_override, agent_override)
+        except (OSError, subprocess.SubprocessError) as exc:
+            # A missing participant must not discard parallel results.
+            return _result(agent, -1, 0, False, "", "", ok=False, verdict="",
+                           session_id=agent.get("session_id"), cost_usd=None,
+                           error="cannot launch %s: %s" % (cli, exc))
+
+    def _dispatch(prompt_override, agent_override):
         active_prompt = prompt_text if prompt_override is None else prompt_override
         active_agent = agent if agent_override is None else agent_override
         if cli == "claude":
@@ -1107,7 +1177,7 @@ def run_agent(agent, cfg):
         res["structured"] = None
         obj, schema_error = (None, None)
         if res.get("ok"):
-            obj, schema_error = _parse_structured(res.get("verdict"), schema)
+            obj, schema_error = _parse_structured(res.get("verdict"), schema, required_ids)
         if schema_error and not res.get("timed_out"):
             sys.stderr.write("  [%s] answer does not match schema (%s) - retrying...\n"
                              % (agent["name"], schema_error))
@@ -1121,18 +1191,15 @@ def run_agent(agent, cfg):
             _record_attempt(res)
             obj, schema_error = (None, None)
             if res.get("ok"):
-                obj, schema_error = _parse_structured(res.get("verdict"), schema)
+                obj, schema_error = _parse_structured(res.get("verdict"), schema, required_ids)
         if schema_error:
             res["ok"] = False
             res["error"] = "answer does not match output_schema: " + schema_error
         res["structured"] = obj
-        expected_ledger = None  # the schema replaces the fenced-ledger check
-    else:
-        expected_ledger = _expected_ledger_kind(prompt_text)
     validation_error = None
     if res.get("ok") and expected_ledger:
         validation_error = _validate_ledger_block(res.get("verdict") or "",
-                                                  expected_ledger)
+                                                  expected_ledger, required_ids)
     if validation_error and not res.get("timed_out"):
         sys.stderr.write("  [%s] invalid ledger (%s) - retrying with schema...\n"
                          % (agent["name"], validation_error))
@@ -1143,9 +1210,10 @@ def run_agent(agent, cfg):
                                             validation_error, expected_ledger)
         res = _invoke(prompt_override=retry_prompt, agent_override=retry_agent)
         res["ledger_retry"] = True
-        res["ledger_validation_error"] = _validate_ledger_block(
-            res.get("verdict") or "", expected_ledger)
-        if res["ledger_validation_error"]:
+        if res.get("ok"):
+            res["ledger_validation_error"] = _validate_ledger_block(
+                res.get("verdict") or "", expected_ledger, required_ids)
+        if res.get("ledger_validation_error"):
             res["ok"] = False
             res["error"] = "invalid ledger after retry: " + res["ledger_validation_error"]
         _record_attempt(res)
@@ -1190,62 +1258,84 @@ def run_agent(agent, cfg):
 # preflight check
 # --------------------------------------------------------------------------
 
-def do_check(probe_claude=True):
+CLIS = ("claude", "codex", "opencode", "agy")
+
+
+def _opencode_auth_summary(stdout, stderr):
+    try:
+        providers = json.loads(stdout)
+    except ValueError:
+        providers = None
+    if isinstance(providers, list) and all(
+            isinstance(p, dict) and isinstance(p.get("connections"), list) for p in providers):
+        return "%d connection(s) configured" % sum(len(p["connections"]) for p in providers)
+    match = re.search(r"(\d+)\s+credentials?\b", stdout + stderr)
+    if match:
+        return "%s provider credential(s) configured" % match.group(1)
+    return "unknown (provider API keys via env may still work)"
+
+
+def do_check(probe_claude=False, clis=None):
     report = {"ok": True, "clis": {}}
-    for cli in ("claude", "codex", "opencode", "agy"):
+    for cli in dict.fromkeys(clis or CLIS):
         path = shutil.which(cli)
         info = {"installed": bool(path), "path": path, "version": None}
         if path:
             try:
                 ver = subprocess.run([cli, "--version"], capture_output=True,
                                      text=True, timeout=20)
-                info["version"] = (ver.stdout or ver.stderr).strip().splitlines()[0]
+                lines = (ver.stdout or ver.stderr).strip().splitlines()
+                info["version"] = lines[0] if lines else None
+                if ver.returncode:
+                    info["error"] = "version check failed"
+                    report["ok"] = False
             except Exception as exc:
                 info["version"] = "could not read version: %s" % exc
+                report["ok"] = False
         else:
             report["ok"] = False
         report["clis"][cli] = info
 
-    # codex exposes an explicit auth check; claude has none headless-friendly,
-    # so its auth is verified implicitly by the first real round.
-    if report["clis"]["codex"]["installed"]:
+    def installed(cli):
+        return report["clis"].get(cli, {}).get("installed", False)
+
+    if installed("codex"):
         try:
             st = subprocess.run(["codex", "login", "status"],
                                 capture_output=True, text=True, timeout=20)
             text = (st.stdout + st.stderr).strip()
             lines = text.splitlines()
-            logged_in = [line for line in lines if "Logged in" in line]
-            report["clis"]["codex"]["auth"] = (
-                logged_in[-1] if logged_in else (lines[-1] if lines else "unknown"))
+            logged_in = st.returncode == 0 and any("Logged in" in line for line in lines)
+            report["clis"]["codex"]["auth"] = "logged in" if logged_in else "not logged in"
             if not logged_in:
                 report["ok"] = False
         except Exception as exc:
             report["clis"]["codex"]["auth"] = "could not check: %s" % exc
+            report["ok"] = False
 
     # opencode lists configured provider credentials for free (no paid probe).
     # A count of 0 is only a warning, not a failure: opencode also accepts
     # provider API keys via environment variables, which `auth list` does not
     # show; auth is then verified implicitly by the first real round.
-    if report["clis"]["opencode"]["installed"]:
+    if installed("opencode"):
         try:
-            st = subprocess.run(["opencode", "auth", "list"],
+            st = subprocess.run(["opencode", "auth", "list", "--format", "json"],
                                 capture_output=True, text=True, timeout=20)
-            text = (st.stdout + st.stderr).strip()
-            match = re.search(r"(\d+)\s+credentials?\b", text)
-            if match:
-                count = int(match.group(1))
-                report["clis"]["opencode"]["auth"] = (
-                    "%d provider credential(s) configured" % count)
-            else:
-                report["clis"]["opencode"]["auth"] = (
-                    "could not parse auth status (exit %s); provider API keys "
-                    "via env vars are still fine" % st.returncode)
-        except Exception as exc:
-            report["clis"]["opencode"]["auth"] = "could not check: %s" % exc
+            if st.returncode:
+                # Older releases only support the human-readable listing.
+                st = subprocess.run(["opencode", "auth", "list"],
+                                    capture_output=True, text=True, timeout=20)
+            auth = _opencode_auth_summary(st.stdout, st.stderr)
+            report["clis"]["opencode"]["auth"] = auth
+            if st.returncode:
+                report["ok"] = False
+        except (OSError, subprocess.SubprocessError):
+            report["clis"]["opencode"]["auth"] = "could not check"
+            report["ok"] = False
 
     # agy fetches the live model catalog via `agy models` for free (no paid
     # turn), which verifies both authentication and backend connectivity.
-    if report["clis"]["agy"]["installed"]:
+    if installed("agy"):
         try:
             st = subprocess.run(["agy", "models"],
                                 capture_output=True, text=True, timeout=25)
@@ -1265,13 +1355,25 @@ def do_check(probe_claude=True):
             report["clis"]["agy"]["auth"] = "could not check: %s" % exc
             report["ok"] = False
 
-    # claude has no headless auth-status command, so auth/connectivity requires
-    # a tiny paid round-trip unless the caller explicitly opts out.
-    if probe_claude and report["clis"]["claude"]["installed"]:
+    if installed("claude") and not probe_claude:
+        # Do not emit the account, organization, or credential metadata.
+        try:
+            st = subprocess.run(["claude", "auth", "status", "--json"],
+                                capture_output=True, text=True, timeout=20)
+            logged_in = json.loads(st.stdout)["loggedIn"] is True and st.returncode == 0
+            report["clis"]["claude"]["auth"] = "logged in" if logged_in else "not logged in"
+            if not logged_in:
+                report["ok"] = False
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            report["clis"]["claude"]["auth"] = "unknown (auth status unavailable)"
+            report["ok"] = False
+
+    if probe_claude and installed("claude"):
         try:
             pr = subprocess.run(
                 ["claude", "-p", "--output-format", "json",
-                 "--permission-mode", "bypassPermissions"],
+                 "--tools", "", "--no-session-persistence", "--permission-mode", "dontAsk"],
+                env=dict(os.environ, AI_REVIEW_JUDGE="1"),
                 input="reply OK", capture_output=True, text=True, timeout=60)
             obj = _last_json_object(pr.stdout or "")
             if obj and obj.get("subtype") == "success" and not obj.get("is_error"):
@@ -1304,31 +1406,53 @@ def _git_root(project_dir):
     return res.stdout.strip() or None
 
 
+def _file_digest(path):
+    """Fingerprint a dirty path without following links or reading devices."""
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return "deleted"
+    digest = hashlib.sha256(str(mode).encode())
+    if stat.S_ISLNK(mode):
+        digest.update(os.fsencode(os.readlink(path)))
+    elif stat.S_ISREG(mode):
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def tree_snapshot(root, raw_dir=None):
+    """Capture HEAD, staged object ids and dirty working bytes, including new files."""
+    excluded = os.path.relpath(os.path.realpath(raw_dir), root) if raw_dir else None
+    # Porcelain v2 includes staged blob ids. -z preserves unusual path names,
+    # --no-renames gives a single record per path, even for moves.
+    status = subprocess.run(["git", "-C", root, "status", "--porcelain=v2", "--branch",
+                             "--untracked-files=all", "--no-renames", "-z"],
+                            capture_output=True, timeout=30, check=True).stdout
+    entries = {}
+    head = None
+    for record in status.split(b"\0"):
+        if record.startswith(b"# branch.oid "):
+            head = record.decode()
+        if not record or record.startswith(b"#"):
+            continue
+        fields = {b"1": 8, b"u": 10, b"?": 1}[record[:1]]
+        path = os.fsdecode(record.split(b" ", fields)[fields])
+        if excluded and (path == excluded or path.startswith(excluded + os.sep)):
+            continue
+        entries[path] = (record.decode(errors="surrogateescape"), _file_digest(os.path.join(root, path)))
+    return {"entries": entries, "head": head}
+
+
 def _status_paths(project_dir, raw_dir):
     root = _git_root(project_dir)
     if not root:
         return None, None
     try:
-        rel_raw = os.path.relpath(os.path.abspath(raw_dir), root)
-    except Exception:
-        rel_raw = None
-    try:
-        res = subprocess.run(["git", "-C", root, "status", "--porcelain=v1", "--untracked-files=all"],
-                             capture_output=True, text=True, timeout=30)
-    except Exception:
+        return root, tree_snapshot(root, raw_dir)
+    except (OSError, subprocess.SubprocessError, KeyError, IndexError):
         return root, None
-    if res.returncode != 0:
-        return root, None
-
-    entries = []
-    for line in res.stdout.splitlines():
-        path = line[3:] if len(line) > 3 else line
-        if " -> " in path:
-            path = path.split(" -> ", 1)[1]
-        if rel_raw and (path == rel_raw or path.startswith(rel_raw.rstrip("/") + "/")):
-            continue
-        entries.append(line)
-    return root, sorted(entries)
 
 
 def git_guard_before(cfg):
@@ -1362,29 +1486,29 @@ def git_guard_after(cfg, before):
             "git_root": before.get("git_root") or root,
             "warning": "mutation detection unavailable: could not read git status after round",
         }
-    before_entries = before.get("before") or []
-    added = [x for x in after if x not in before_entries]
-    removed = [x for x in before_entries if x not in after]
+    old, new = before["before"]["entries"], after["entries"]
+    revision_changed = before["before"]["head"] != after["head"]
     return {
         "available": True,
-        "git_root": before.get("git_root") or root,
-        "mutated_tree": bool(added or removed),
-        "before_dirty": bool(before_entries),
-        "added_or_changed": added,
-        "removed_or_reverted": removed,
-        "note": "Uses git status; gitignored files are not detected.",
+        "git_root": root,
+        "mutated_tree": old != new or revision_changed or root != before["git_root"],
+        "before_dirty": bool(old),
+        "added_or_changed": sorted(p for p in new if new[p] != old.get(p)),
+        "removed_or_reverted": sorted(old.keys() - new.keys()),
+        "head_changed": revision_changed,
+        "note": "Snapshot excludes ignored files and runner logs. Submodule contents are not hashed.",
     }
 
 
 def validate_raw_dir(project_dir, raw_dir):
     """Return an error string if raw_dir is not an allowed script-write path."""
-    project_abs = os.path.abspath(project_dir)
-    raw_abs = os.path.abspath(raw_dir)
+    project_abs = os.path.realpath(project_dir)
+    raw_abs = os.path.realpath(raw_dir)
     try:
         common = os.path.commonpath([project_abs, raw_abs])
     except ValueError:
         return "raw_dir must be inside project_dir"
-    if common != project_abs:
+    if common != project_abs or raw_abs == project_abs:
         return "raw_dir must be inside project_dir"
     return None
 
@@ -1398,15 +1522,16 @@ def main():
     ap.add_argument("--config", help="path to round config JSON")
     ap.add_argument("--check", action="store_true",
                     help="verify the CLIs are installed and authenticated")
-    ap.add_argument("--probe-claude", action="store_true",
-                    help="with --check, run a tiny (paid) claude round-trip "
-                         "to verify its auth/connectivity (default)")
-    ap.add_argument("--no-probe-claude", action="store_true",
-                    help="with --check, skip the tiny paid claude auth probe")
+    ap.add_argument("--cli", choices=CLIS, action="append",
+                    help="with --check, select a participant (repeatable, default all)")
+    probe = ap.add_mutually_exclusive_group()
+    probe.add_argument("--probe-claude", action="store_true",
+                       help="with --check, opt in to a paid Claude round-trip")
+    probe.add_argument("--no-probe-claude", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     if args.check:
-        return do_check(probe_claude=(not args.no_probe_claude))
+        return do_check(probe_claude=args.probe_claude, clis=args.cli)
 
     if not args.config:
         ap.error("either --config or --check is required")
@@ -1425,6 +1550,12 @@ def main():
         print(json.dumps({"ok": False, "error": "no agents in config"}))
         return 1
 
+    names = [a.get("name") for a in agents]
+    if (not all(isinstance(n, str) and n and os.path.basename(n) == n for n in names)
+            or len(set(names)) != len(names) or not isinstance(cfg.get("round", 0), int)):
+        print(json.dumps({"ok": False, "error": "expected unique agent names without paths and integer round"}))
+        return 1
+
     sys.stderr.write("Running round %s with %d agent(s) in parallel...\n"
                      % (cfg.get("round", "?"), len(agents)))
     sys.stderr.flush()
@@ -1437,7 +1568,7 @@ def main():
     git_guard = git_guard_after(cfg, guard_before)
 
     out = {
-        "ok": all(r["ok"] for r in results),
+        "ok": all(r["ok"] for r in results) and not git_guard["mutated_tree"],
         "round": cfg.get("round"),
         "git_guard": git_guard,
         "results": results,

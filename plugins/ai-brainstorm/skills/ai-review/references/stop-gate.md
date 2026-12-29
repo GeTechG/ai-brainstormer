@@ -55,8 +55,8 @@ serves all four hosts:
   (`.git/ai-review-stop-gate.json`), so it is per-repo, never committed, and
   needs no restart. Linked worktrees follow the main checkout's setting and keep
   only their own review state (`last_fingerprint`, `in_flight`).
-- It only runs when the tree changed since its last review (a fingerprint of
-  `git status` + `git diff HEAD` + untracked file contents), so turns without
+- It only runs when the tree changed since its last review (a fingerprint of HEAD,
+  Git status, staged object ids and dirty or untracked file contents), so turns without
   edits cost nothing, and a BLOCK is raised once — if you answer it without
   changing code, the next stop passes (no infinite loop). A tree counts as
   reviewed only after a valid ALLOW/BLOCK, so a failed judge run is retried on
@@ -67,7 +67,7 @@ serves all four hosts:
   own limits.
 - The judge is read-only (same `read_only` enforcement), fed the agent's last
   message as context when available, and answers `ALLOW:`/`BLOCK:` on its first
-  line. Any gate failure (CLI missing, timeout, unparseable answer) **fails
+  line. Any gate failure (CLI missing, timeout, incomplete review, unparseable answer) **fails
   open** with a visible warning rather than trapping the session.
 - When a stop is blocked, treat the reason like a judge finding: confirm it at
   the cited location, then fix or rebut.

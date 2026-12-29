@@ -14,9 +14,8 @@
 #   ./install-opencode.sh --project <dir>    # project (<dir>/.opencode/skills)
 #   ./install-opencode.sh --copy             # copy files instead of symlinking
 #
-# Re-run after updating this repository: symlinks always point at the current
-# files; --copy refreshes the copied files in place. A real (non-symlink)
-# directory with the same name is never overwritten.
+# Symlinks follow repository updates. Existing real skill directories,
+# including previous copies, are never overwritten.
 set -euo pipefail
 
 mode=link
@@ -43,14 +42,22 @@ mkdir -p "$dest"
 
 for skill in ai-brainstorm ai-review; do
   target="$dest/$skill"
-  if [ -d "$target" ] && [ ! -L "$target" ]; then
-    echo "skip $skill: real directory already exists at $target (remove it to reinstall)" >&2
+  if [ -e "$target" ] && [ ! -L "$target" ]; then
+    echo "skip $skill: $target already exists (move it aside to reinstall)" >&2
     continue
   fi
   if [ "$mode" = link ]; then
     ln -sfn "$src/$skill" "$target"
     echo "linked  $skill -> $target"
   else
+    # Never copy through a link into the checkout or an unrelated directory.
+    if [ -L "$target" ]; then
+      if [ ! "$target" -ef "$src/$skill" ]; then
+        echo "skip $skill: unrelated symlink at $target" >&2
+        continue
+      fi
+      unlink "$target"
+    fi
     mkdir -p "$target"
     cp -R "$src/$skill/." "$target/"
     echo "copied  $skill -> $target"

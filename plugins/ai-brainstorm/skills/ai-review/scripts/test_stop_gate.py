@@ -28,6 +28,10 @@ class ParseAnswer(unittest.TestCase):
         self.assertEqual(decision, "block")
         self.assertIn("a.py:2", reason)
 
+    def test_empty_decisions_or_unavailable_input_are_not_reviews(self):
+        for answer in ("ALLOW:", "BLOCK: ", "ERROR: missing base"):
+            self.assertIsNone(sg.parse_answer(answer)[0])
+
     def test_unexpected(self):
         self.assertEqual(sg.parse_answer("Looks fine")[0], None)
         self.assertEqual(sg.parse_answer("")[0], None)

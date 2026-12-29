@@ -1,11 +1,12 @@
 {
+  "title": "ai-review findings",
   "type": "object",
   "additionalProperties": false,
   "required": ["summary", "findings", "verdict", "questions"],
   "properties": {
     "summary": {
       "type": "string",
-      "description": "2-4 sentences: a terse ship/no-ship assessment and the headline issues."
+      "description": "Scope actually inspected, decisive checks or findings, and any coverage gaps."
     },
     "findings": {
       "type": "array",
@@ -31,7 +32,7 @@
         }
       }
     },
-    "verdict": {"type": "string", "enum": ["CHANGES_REQUESTED", "CLEAN"]},
+    "verdict": {"type": "string", "enum": ["CHANGES_REQUESTED", "CLEAN", "INCOMPLETE"]},
     "questions": {
       "type": "array",
       "description": "Decisions or facts only the user has that block a finding; empty if none.",

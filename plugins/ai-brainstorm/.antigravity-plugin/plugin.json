@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ai-brainstorm",
   "displayName": "AI Brainstorm",
-  "version": "1.13.0",
-  "description": "Multi-agent cross-model brainstorming and adversarial code review for Claude Code, Codex, opencode, and Antigravity.",
+  "version": "1.14.0",
+  "description": "Cross-model brainstorming, joint research with source checks, and independent code review for Claude Code, Codex, opencode, and Antigravity.",
   "author": {
     "name": "sergey",
     "url": "https://github.com/GeTechG"

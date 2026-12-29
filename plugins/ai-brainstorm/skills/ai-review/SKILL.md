@@ -1,440 +1,123 @@
 ---
 name: ai-review
 description: >-
-  Cross-model adversarial code review for Claude Code, Codex, opencode, or
-  Antigravity. A read-only judge from the other model family reviews changes in
-  a clean CLI session; the live respondent fixes or rebuts findings round by
-  round until no important issues remain. Use for independent review, audit,
-  sign-off, pull requests, branches, uncommitted changes, or requests such as
-  "have another model review this diff". Uses a schema-enforced JSON findings
-  ledger and auto-cleans its runtime directory once all blocking/important
-  findings are closed; also supports full-codebase mode with parallel judge
-  specialists and dual diff-only mode with two fresh independent reviewers for
-  critical schemas, migrations, APIs, wire formats, vendored patches, or
-  security-sensitive changes. Trigger full-codebase mode for whole-project
-  audits, and dual mode for two-reviewer, frozen-diff, or clean-context
-  requests. Also toggles an opt-in stop-review gate (a judge reviews every turn
-  that changed code before the agent may stop) on requests like "turn on the
-  review gate".
+  Cross-model code review of uncommitted changes, paths, commits, branches
+  and PRs. Use for independent review, review and fix loops, whole-repository
+  audits, two fresh reviewers of a frozen diff, or configuring the opt-in
+  stop-review gate. For design debates or joint research use ai-brainstorm.
 ---
 
 # AI Review
 
-You are the **respondent** in a cross-model code review. Unlike `ai-brainstorm`
-(where you stay a neutral orchestrator and every agent is headless and
-read-only), here **you are a participant**: you own the code under review, you
-**fix** it, and you drive the loop. A **judge** — a separate CLI session of a
-*different model* — adversarially reviews your uncommitted changes, returns
-findings, and you fix or rebut them, round after round, until the judge reports
-the change is clean.
+You are the respondent. A headless judge independently inspects the code.
+Verify its findings, fix or rebut them and obtain a new verdict. Respect a
+request for report-only review throughout, including in alternate modes.
+Use English for agent exchanges and records, the user's language for chat.
+Only the respondent can edit the project.
 
-```
-   you (RESPONDENT) — live session that launched the skill
-        │  own the change · fix or rebut findings · drive the loop · WRITE code
-        │
-   run_round.py — launches the judge, read-only, resumes its session
-        │
-   JUDGE — fresh clean session of a DIFFERENT model
-        │  reviews the live `git diff` · emits a findings ledger · read-only
-        └────────►  "here is what is wrong, by file:line, with evidence"
-```
+## Route first
 
-Why a different model judges: a second model from another family catches what
-your own model's blind spots miss. The judge starts cold (clean session, no
-memory of your reasoning) so it reviews the *code*, not your rationalizations.
+- **Gate configuration or status** → [stop gate](references/stop-gate.md).
+  No review run is needed to change the setting.
+- **Whole-project audit** → [specialists](references/full-codebase-mode.md).
+  All source is in scope. Each specialist owns a slice.
+- **Critical contracts, migrations, security-sensitive or vendored patches,
+  two independent reviewers, clean-context or diff-only requests** →
+  [dual diff](references/dual-diff-mode.md). Freeze one diff for both.
+- **Standard diff** → one judge in a fresh session, resumed on later rounds.
 
-**Modes.**
-- **Standard diff review (default, below):** supports uncommitted / PR-branch /
-  commit / paths scope, uses a schema-enforced JSON findings ledger for
-  reliable convergence and resume, reports the outcome in chat, and auto-cleans
-  `reviews/<slug>/` once all `blocker`/`important` findings are closed (unless
-  the user asks to save a report).
-- **Full-codebase mode (`references/full-codebase-mode.md`):** audits the
-  entire repo (nothing pre-existing) via parallel cross-model judge specialists.
-- **Dual diff-only mode (`references/dual-diff-mode.md`):** for critical
-  slices (schemas, migrations, API/wire contracts, fork patches, security) —
-  two independent fresh reviewers see only the frozen diff (never resumed), and
-  verdict divergence is itself a finding.
-- **Stop-review gate (`references/stop-gate.md`):** opt-in per-repo hook that
-  reviews every turn with code edits before stopping.
+Use the shared rules below for every review. Apply the selected mode's
+overrides for inputs, sessions and closure.
 
-## Roles
+## Establish scope
 
-- **Respondent** = **you**, the live agent running this skill. You may have the
-  full prior context of how the change was made, or none — either way you must
-  **investigate the change yourself** before defending it, exactly as the judge
-  will. You are the only one who writes to the project.
-- **Judge** = a headless CLI of a **different model** (`codex`, `claude`, or
-  `agy` — **never pick `opencode` as a judge**, even if `run_round.py --check`
-  reports it installed). Detect which host is running this skill: if you are
-  Claude, the default judge is **`codex`**; if you are Codex, the default judge
-  is **`claude`**; if you are opencode or Antigravity, the default judge is
-  **`codex`** (or `claude`). If the preferred judge is unavailable, try another
-  supported cross-model CLI first (`codex`, `claude`, or `agy`). If **no other
-  provider is available** (missing, unauthenticated, or failing), fall back to a
-  fresh, clean session of **your own model family** using the **smartest / most
-  capable model (and high reasoning effort) available** in that CLI (see
-  `references/runner-and-schema.md`), and disclose to the user that same-family
-  fallback is being used (weaker model diversity).
-  The judge is **read-only** (`codex` by its OS sandbox, forced to `read-only`
-  by the agent's `read_only: true` whatever `~/.codex/config.toml` says;
-  `claude` with editing tools disabled; `agy` via session-only `--settings`
-  denying `write_file(*)`) and reviews the real working tree.
+State the scope briefly. Check it yourself before starting. Save the commands
+and resolved refs in `state.json`. Distinguish command failure, an empty
+scope and lost access. Stop on confirmed empty scope without calling a judge.
+Exclude `reviews/` and `brainstorms/` orchestration records from review.
 
-## Invariants — do not break these
+| Scope | What the judge must inspect |
+|---|---|
+| Uncommitted (default) | `git diff HEAD` plus `git ls-files --others --exclude-standard`. Read new files individually. Before the first commit inspect staged and unstaged contents directly. |
+| Paths | Restrict both commands to the specified paths with `--` and quoted path arguments. |
+| Branch or PR | Identify the actual base and head. Review `git diff <base>...<branch>` from their merge base. For a GitHub PR use `gh pr checkout <number>` on a safe checkout. Preserve local work. |
+| Single commit | Inspect `git show <sha>`. A historical diff is immutable. If fixing, include the separate fix diff against that revision on subsequent rounds, isolated from unrelated changes. |
 
-1. **Only you write to the project.** The judge is read-only and never edits,
-   creates, or deletes files. `run_round.py`'s git-guard verifies the tree was
-   not mutated *during a judge round*; between rounds, you (the respondent) are
-   the one who changes files, and that is expected.
-2. **The judge reviews the live repo, not a snapshot.** Each round the judge
-   re-runs the scope's diff command itself in the project dir (`git diff HEAD`
-   for uncommitted changes, `git diff <base>...HEAD` for a PR/branch), so it
-   always sees your latest fixes — working-tree edits *or* new fix commits. You
-   never paste the diff — you tell it the scope; it reads the code.
-3. **The judge keeps one session for the whole review.** Round 1 is a fresh
-   session; later rounds *resume* it (`session_id`), so the judge remembers the
-   findings it already raised and can tell what you actually resolved.
-4. **Findings are evidence-gated.** Every finding must cite `file:line` and a
-   concrete reason. A finding without checkable evidence is dropped, not fixed.
-5. **You may rebut, not only fix.** When a finding is wrong, you rebut it with
-   evidence rather than damaging the code to silence the judge. Convergence
-   requires the *judge* to accept your rebuttal — you do not get to close a
-   finding unilaterally.
+## Setup
 
-## What is reviewed (scope)
+1. Choose a different family when available. Claude host → Codex, Codex →
+   Claude, opencode or Antigravity → Codex or Claude. Try the remaining
+   available families among `codex`, `claude` and `agy` before falling back
+   to the strongest available same-family model with high effort in a fresh
+   session. Disclose this fallback. Never use opencode as a review judge.
+   Respect explicit choices. See [runner and schema](references/runner-and-schema.md).
+2. Preflight the selected CLI(s) with
+   `python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --check --cli <cli>`.
+   Inform the user of additional parallel costs before a dual or full review.
+3. Create a new `reviews/<unique-slug>/.raw/`. Never reuse an unrelated
+   directory. Initialize `findings.json` as `{"version":1,"findings":[]}`
+   and write `state.json`. Resume interrupted reviews from the existing
+   scope, sessions, pending ids, round and threshold. Defaults follow.
 
-Confirm the scope in one sentence before starting. Three shapes:
-
-- **Uncommitted changes (default):** `git status` + `git diff HEAD`, **including
-  new untracked files**. Fixes are working-tree edits.
-- **PR / branch:** everything the branch *introduces* vs its base — use the
-  **three-dot merge-base diff** `git diff <base>...<branch>` (e.g.
-  `git diff main...HEAD`), **not** two-dot, so a base that moved ahead does not
-  add noise. The base defaults to the repo's main branch; ask if unclear. For a
-  GitHub PR, check it out first (`gh pr checkout <number>`), then review
-  `git diff <base>...HEAD`. **Fixes are new commits on the branch** (see Phase 3),
-  so the judge's `base...HEAD` diff picks them up each round.
-- **Explicit paths or a single commit:** `git diff HEAD -- <paths>`, or
-  `git show <sha>` for one commit.
-- **Whole codebase (full-codebase mode):** not a diff at all — the entire
-  existing source tree is under review, and there is no introduced-vs-pre-existing
-  split (every real problem is in scope and blocks). This shape fans the review
-  out across cross-model judge *specialists*; see "Full-codebase mode" for the
-  full procedure, the scope command, and its `state.json` shape.
-
-In every shape the judge raises findings on the *introduced* lines; anything
-pre-existing it notices is marked `pre_existing: true` and does **not** block. The
-exact scope (mode, base, branch/paths) is recorded in `state.json` so re-review
-rounds and resume use the identical diff command. (**Dual diff-only mode**
-reuses these same diff shapes — it changes the *delivery*, freezing the diff and
-pasting it into two clean-context reviewers' prompts; see "Dual diff-only mode".)
-
-## Review dimensions
-
-The judge reviews comprehensively but **adapts** the applicable dimensions to the
-project type. Default to **correctness**; do not let it drown the review in style
-nits.
-
-**Core (always on):**
-1. **Correctness / logic** — bugs, off-by-one, null/undefined handling, wrong
-   conditionals, dead paths, "does it do what it claims".
-2. **Edge cases & error handling** — unhandled exceptions, silent failures,
-   swallowed errors; concurrency/races for concurrent code.
-3. **Security** — injection, hardcoded secrets, unsafe deserialization/crypto,
-   missing input validation, data/PII exposure.
-4. **Project-convention adherence** — existing patterns, structure, naming, and
-   any rules in `CLAUDE.md`/`AGENTS.md`.
-5. **Simplicity / reuse** — duplication, over-engineering, reinventing existing
-   utilities.
-6. **Tests** — new branches covered, tests assert real behavior, they pass.
-
-**Also on by default (this configuration):**
-7. **Architecture / design** — coupling, separation of concerns, integration
-   with existing systems.
-8. **Performance / efficiency** — bottlenecks, O(n²), leaks — *only* when it is a
-   real problem, not speculative.
-9. **Production readiness** — migrations, backward compatibility, rollback safety.
-10. **Documentation / comments** — completeness; comments left stale by the change.
-
-The exact dimension set is recorded in `state.json` (`dimensions`) so a run is
-reproducible; the user may trim it at setup.
-
-## Severity and the stop threshold
-
-Three tiers, and the judge must **not** inflate them:
-
-- 🔴 **blocker** — would break production or is a security hole.
-- 🟡 **important** — a real bug, missing case, or convention violation worth fixing.
-- ⚪ **nit** — style/preference; reported, capped (~5, then "+N similar"), **never
-  blocks**.
-
-**Stop threshold (this configuration): `blocker + important`.** The loop ends when
-no `open` finding of severity `blocker` or `important` remains — every one is
-either `resolved` (you fixed it) or `rebutted` *and accepted by the judge*. Nits
-may remain open without blocking. After round 1, the judge must **not** raise new
-nits on unchanged code (re-review suppression). A hard cap (`max_rounds`, default
-4) bounds a review that will not converge.
-
-## Review directory layout
-
-Keep on-disk ceremony minimal — only what is needed for reliable convergence,
-resuming an interrupted run, and runner I/O:
-
-```
-reviews/<slug>/
-├── state.json           # machine state: round, scope, judge agent + session id, threshold, dimensions
-├── findings.json        # the findings ledger across rounds — SOURCE OF TRUTH for convergence
-└── .raw/                # run_round.py raw output + prompts + configs (debug; script-written)
-```
-
-**Language policy.** All communication between you and the judge is in
-**English** — every prompt you send and every findings list, ledger, and
-question the judge returns. `.raw/`, `state.json`, and the judge fields in
-`findings.json` therefore hold English. Only your *direct* interaction with the
-user follows the user's language: relay the judge's questions and write the
-chat summary in the user's language. You are the translation boundary;
-translate user answers into English before feeding them into the next judge
-prompt.
-
-**Cleanup policy.** This directory is runtime output (gitignored):
-- **Closed cleanly (`CLEAN`, no open `blocker`/`important`):** deliver the
-  summary in chat and **remove `reviews/<slug>/`** (and remove `reviews/` if it
-  is now empty).
-- **Not closed cleanly** (open `blocker`/`important` remain at `max_rounds`,
-  error, or interrupted): **keep `reviews/<slug>/`** (`state.json`,
-  `findings.json`, `.raw/`) so the user can inspect the open points or resume
-  later. (Only write a markdown report file if the user explicitly asks to save
-  one.)
-
-## The turn structure
-
-| round | who runs   | what happens                                            |
-|-------|------------|---------------------------------------------------------|
-| 1     | judge      | fresh session reviews the scope → findings ledger       |
-| —     | respondent | you fix / rebut each finding, log it, update the tree   |
-| 2     | judge      | *resumed* session re-reviews the live tree → updated ledger |
-| —     | respondent | fix / rebut what remains                                |
-| 3     | judge      | …                                                       |
-
-The loop ends when the ledger has no `open` blocker/important finding, or at
-`max_rounds`.
-
-## Workflow
-
-Tell the user what is happening between phases — a judge round takes minutes.
-
-### Phase 0 — Setup
-
-1. **Settle the scope.** Pick the shape (see "What is reviewed"): uncommitted
-   changes (default), a PR/branch (resolve the base — default the repo's main
-   branch — and `gh pr checkout` first for a GitHub PR), or explicit paths / a
-   commit. Confirm it in one sentence. If the chosen scope is *empty* (no diff),
-   say so and stop.
-2. **Pick the judge.** Choose from the supported judge CLIs (`codex`, `claude`,
-   `agy` — **never use `opencode` as a judge**, even if `run_round.py --check`
-   shows it installed). Pick the other model family by default: `codex` when
-   hosted by Claude Code, `claude` when hosted by Codex, `codex` (or `claude`)
-   when hosted by opencode or Antigravity. If the preferred judge is
-   unavailable, try another supported cross-model CLI first (`codex`, `claude`,
-   or `agy`). If **no other provider is available**, fall back to a fresh, clean
-   session of **your own model family** using the **smartest / most capable
-   model (and high reasoning effort) available** in that CLI, and disclose the
-   weaker model diversity to the user.
-   For cross-model judges, leave `judge.model: null` and `judge.effort: null`
-   unless the user explicitly asks to override them. In **same-family
-   fallback**, explicitly select the smartest available model and high reasoning
-   effort (unless the user overrides them) — see `references/runner-and-schema.md`
-   for per-CLI model names, strongest-model picks, effort levels, and read-only
-   enforcement.
-3. **Confirm dimensions and threshold** only if the user wants to deviate from the
-   defaults above. If the user named a **focus** ("focus on the retry logic",
-   "check auth"), record it in `state.json` (`focus`) — it fills `{USER_FOCUS}`
-   in the round-1 prompt (the judge weighs it heavily but still reports other
-   material issues). Dual diff-only mode ignores it (clean context).
-4. **Preflight the judge CLI:**
-   ```bash
-   python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --check
-   ```
-   (Shared with `ai-brainstorm`; pass `--no-probe-claude` when the judge is not
-   `claude` to skip the tiny paid Claude probe.) If the preferred cross-model
-   CLI is missing or unauthenticated, try another available cross-model
-   supported CLI (`codex`, `claude`, `agy`); if **no other provider is
-   available**, fall back to a fresh same-family session with the smartest
-   available model (disclosing the fallback and mentioning how to fix the
-   missing cross-model CLI; see `references/runner-and-schema.md`). Stop only if
-   no supported judge CLI is usable at all.
-5. **Create the review.** Invent a short kebab-case `slug`. Create
-   `reviews/<slug>/.raw/`, write `state.json`, and initialize an empty
-   `findings.json`. Do not write extra overview or per-round markdown files —
-   `state.json`, `findings.json`, and `.raw/` are all that is needed during the
-   run.
-
-`state.json` shape:
 ```json
 {
-  "slug": "fix-auth-redirect",
-  "scope_summary": "one-line summary of what is under review",
-  "scope": {"mode": "uncommitted", "base": null, "branch": null, "paths": [],
-            "diff_cmd": "git diff HEAD"},
-  "status": "round-1",
-  "round": 1,
-  "max_rounds": 4,
-  "stop_threshold": "important",
-  "focus": null,
-  "dimensions": ["correctness","edge-cases","security","conventions","simplicity",
-                 "tests","architecture","performance","prod-readiness","docs"],
-  "judge": {"name": "codex", "cli": "codex", "model": null, "effort": null, "session_id": null}
+  "slug":"fix-redirect","scope_summary":"Uncommitted redirect changes",
+  "scope":{"mode":"uncommitted","base":null,"branch":null,"paths":[],
+    "diff_cmd":"git diff HEAD","new_files_cmd":"git ls-files --others --exclude-standard"},
+  "status":"round-1","round":1,"max_rounds":4,"stop_threshold":"important",
+  "focus":null,
+  "dimensions":["correctness","edge-cases","security","conventions","simplicity",
+                "tests","architecture","performance","prod-readiness","docs"],
+  "judge":{"name":"codex","cli":"codex","model":null,"effort":null,"session_id":null}
 }
 ```
 
-This example assumes Claude Code is the respondent. When Codex, opencode, or
-Antigravity is the respondent, set the judge to a different family:
-`judge.name`/`judge.cli` = `"claude"` (e.g. from Codex) or `"codex"`/`"claude"`
-(from opencode or Antigravity).
+## Review loop
 
-`findings.json` starts as:
-```json
-{ "version": 1, "findings": [] }
-```
+1. Build the [judge prompt](references/review-prompts.md) for this turn. Use
+   the recorded scope every time. Standard judges read the current tree.
+   In live reviews pass the user's focus and constraints without your preferred
+   conclusion. On resume include prior outstanding ids, responses and answers.
+2. Write `.raw/round-N-<name>.prompt.md` and `.raw/round-N.config.json`.
+   Each judge requires `read_only: true` and the absolute `output_schema`.
+   Set `required_ids` to the judge's outstanding ids on resumed rounds.
+   Run `python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --config /abs/.raw/round-N.config.json`.
+3. Check `git_guard` and success per result before accepting verdicts.
+   Stop on mutation. Report any unavailable check. Save each `session_id`
+   (except dual), round and usage. Read `structured` only. A failed call,
+   `INCOMPLETE`, or missing coverage cannot clear the review. Recover the
+   specific missing input or stop with the gap recorded. A concrete clean
+   review needs no extra round just to produce criticism.
+4. Merge findings by stable id, keeping prior evidence and responses.
+   A diff issue blocks only if introduced and `blocker` or `important`.
+   Nits and `pre_existing: true` are advisory. Check severity changes and
+   reclassification against the code. Acknowledgement, silence or your own
+   reply cannot close a material finding. Require judge-confirmed `resolved`
+   or `rebutted` with specific evidence. Dual mode has separate closure rules.
+5. For each open material issue, trace the cited path, trigger, consequence
+   and existing safeguards. Confirmed → fix minimally and run relevant
+   tests. Incorrect → rebut with a concrete counterexample or evidence.
+   Record `response` with `action` (`fixed`, `rebutted` or `deferred`),
+   `evidence` and `note`. Relay blocking judge questions only if the answer
+   cannot be established locally. Do not edit or commit on a report-only
+   request.
+6. Working-tree fixes stay uncommitted. In branch scope use fix commits on
+   the reviewed branch when authorized so the diff includes them. Otherwise
+   include the separate working-tree fix diff explicitly. Never stage
+   unrelated files or push. Repeat on the updated scope while a specific
+   check can change the result. Respect `max_rounds` (default 4). At the cap
+   distinguish unverified fixes from judge-confirmed resolutions.
 
-### Phase 1 — Investigate your own change first
+## Finish and cleanup
 
-Before the judge runs, **read the scope's diff yourself** (`scope.diff_cmd`, e.g.
-`git diff HEAD` or `git diff <base>...HEAD`, plus `git status`). You must
-understand the change well enough to fix and to rebut — whether or not you
-authored it in this session. This is what lets you push back on a wrong finding
-instead of blindly "fixing" it.
+Report scope and outcome, confirmed findings and fixes with test results,
+accepted rebuttals, open issues, coverage gaps, fallback and round count.
+Post progress between rounds. Save a report only when requested, outside the
+temporary directory.
 
-### Phase 2 — Judge round
-
-1. Build the judge prompt from `references/review-prompts.md`:
-   - **Round 1:** the *Judge round 1* template — full scope, dimensions, severity
-     rules, the adversarial stance, and the JSON output contract.
-   - **Round ≥ 2:** the *Judge re-review* template — short. "You reviewed this
-     change before; I have addressed your findings. Re-run the scope's diff and
-     re-review the **current** change; update the ledger: mark what is now
-     resolved, keep what still stands, and consider my rebuttals." Do not
-     re-explain the rules; the resumed session remembers them.
-   Write the prompt to `.raw/round-N-judge.prompt.md`.
-2. Write the round config (see "Calling run_round.py"): **one agent** (the judge),
-   `session_id: null` for round 1, the saved id thereafter. Run it.
-3. Persist: save the returned `session_id` (and updated round number) into
-   `state.json` (`run_round.py` already keeps the raw prompt, config, and judge
-   output in `.raw/`). Log duration and cost/tokens in your brief chat update.
-4. **Update `findings.json`.** Merge the runner's `structured.findings` by `id`,
-   preserving history. A finding the judge confirms is resolved gets
-   `status: "resolved"` with `resolved_by` naming the concrete change. A finding
-   the judge accepts your rebuttal on gets `status: "rebutted"`. New issues get
-   fresh ids and `status: "open"`.
-5. **Inspect `git_guard`.** If `mutated_tree` is true, the judge wrote to the tree
-   despite being read-only — stop and tell the user.
-
-### Phase 3 — Respondent round (you fix or rebut)
-
-For every `open` finding at or above the stop threshold (`blocker`, `important`;
-nits are optional):
-
-1. **Investigate** the cited `file:line` to confirm the finding is real.
-2. Decide and act:
-   - **Real** → **fix it.** Make the change, keep it minimal and in the project's
-     style. Note what you changed. **In PR/branch scope, commit the fixes** (one
-     or more fix commits on the branch) so the judge's `<base>...HEAD` diff
-     reflects them next round; in uncommitted scope they are just working-tree
-     edits. Do not commit unless the scope is a branch, or the user asked.
-   - **Wrong** → **rebut it** with concrete evidence (file/line/command output)
-     showing why it does not hold. Do **not** mangle the code to appease a bad
-     finding — an unearned "fix" ships worse code.
-   - **Genuine judgment call or needs a fact only the user has** → per this
-     configuration, you rebut on evidence where you can; for a true judgment call,
-     surface it to the user (see below) and record their decision as authoritative.
-3. Update each finding's response fields in `findings.json` (`response.action`
-   = `fixed | rebutted | deferred`, with concrete evidence).
-4. If a finding needs a user decision, ask the user now (use `AskUserQuestion` for
-   crisp choices), record it, and treat the answer as authoritative in the next
-   judge prompt.
-
-Then go back to **Phase 2** with the judge's resumed session.
-
-### Phase 4 — Convergence and finalize
-
-**Convergence** (check the ledger, not the prose): every finding of severity
-`blocker`/`important` is `resolved`, or `rebutted` *and* the judge did not
-re-raise it in its latest round. A judge that simply goes quiet is not
-convergence — if open ids were neither re-raised nor acknowledged, run one more
-judge round asking it to explicitly resolve or hold each open id. If a rebuttal
-and a finding circle with no new evidence, that point is either decidable with
-more evidence (tell the relevant side to go get it) or a judgment call (ask the
-user). At `max_rounds`, stop and document anything still standing.
-
-Present the outcome to the user in chat (in the user's language) using this
-concise structure:
-
-```
-# Cross-model review: <scope>
-
-## Outcome
-Clean / clean-with-open-nits / stopped at round cap — one line.
-
-## What the judge caught and what changed
-One line per resolved blocker/important finding: the issue and the fix.
-
-## Rebuttals the judge accepted
-Findings you pushed back on, with the evidence that settled them.
-
-## Open points   (only if any blocker/important remained, or nits left open)
-Each stated fairly, with your recommendation.
-
-## Rounds
-One line per round: what the judge raised, what you did.
-```
-
-Then apply the **cleanup policy**:
-- **All `blocker`/`important` findings are closed (`CLEAN`):** delete
-  `reviews/<slug>/` (and remove `reviews/` if it is now empty, e.g.
-  `rm -rf reviews/<slug> && rmdir reviews 2>/dev/null || true`), unless the
-  user explicitly asked to keep the review files.
-- **Any `blocker`/`important` finding remains open** (stopped at `max_rounds`,
-  error, or interrupted): update `state.json` (`status: "stopped-with-open"`)
-  and **keep `reviews/<slug>/`** (`state.json`, `findings.json`, `.raw/`) so
-  the review can be inspected or resumed later.
-
-## Calling `run_round.py` and findings schema
-
-Write `.raw/round-N.config.json` with `read_only: true` and
-`output_schema: "<skill-dir>/references/findings.schema.json"` on **every**
-judge, then run:
-
-```bash
-python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --config /abs/.raw/round-N.config.json
-```
-
-Read `structured` (the schema-validated `{summary, findings, verdict, questions}`
-object — never parse judge prose), carry `session_id` into re-reviews, log
-`duration_seconds` and `cost_usd` (`claude`) / `tokens` (`codex`, `agy`), and
-always check `git_guard.mutated_tree`. Add
-`"response": {"action": "fixed|rebutted|deferred", "evidence": "...", "note": "..."}`
-per finding in `findings.json`.
-
-**Read `references/runner-and-schema.md`** for the full config JSON, findings
-schema example, per-CLI model/effort/auth table, and edge-case rules (cleanup
-policy: auto-delete `reviews/<slug>/` once all `blocker`/`important` findings
-are closed; never commit unless branch scope or user asked).
-
-## Alternate modes & stop-review gate
-
-- **Full-codebase mode (whole-project audit):** reviews the entire source tree
-  (nothing pre-existing) by fanning out parallel cross-model judge specialists
-  and re-sweeping each round. **Read `references/full-codebase-mode.md` before
-  running this mode.** Templates: *Judge specialist* in
-  `references/review-prompts.md`.
-- **Dual diff-only mode (critical slices):** freezes the diff and sends it to
-  two independent fresh reviewers (default `codex` + `claude`, never resumed);
-  verdict divergence is reported immediately as a signal. **Read
-  `references/dual-diff-mode.md` before running this mode.** Template: *Judge
-  diff-only* in `references/review-prompts.md`.
-- **Stop-review gate (Claude Code, Codex, opencode, Antigravity):** opt-in
-  per-repo gate (`stop_gate.py --enable|--disable|--status`, optional
-  `--cli auto|codex|claude|agy`) that reviews uncommitted changes
-  before every turn ends. **Read `references/stop-gate.md` before toggling or
-  configuring the gate.**
+Clean requires a successful current `CLEAN` verdict from every required judge
+and no open material finding or unresolved coverage gap in the merged record.
+Only then remove this run's `reviews/<slug>/` and the empty parent, unless
+asked to retain it. Preserve unrelated files. On interruption, error, missing
+checks or open material findings, keep the directory with the stop reason and
+tell the user where to resume.
