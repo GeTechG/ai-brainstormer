@@ -62,16 +62,16 @@ structured JSON.
   ]
 }
 ```
-- Exactly **one agent** in diff and lite modes; **N specialist judges** in
+- Exactly **one agent** in standard diff mode; **N specialist judges** in
   full-codebase mode (run in parallel, each resumed by its own `session_id`);
   **two reviewers** in dual diff-only mode (`session_id: null` every round,
   never resumed).
 - `session_id`: `null` for round 1 (fresh session); the saved id thereafter
   (except dual diff-only mode, which keeps `null` always).
-- `read_only`: **always `true` for every judge, in every mode** (lite included).
+- `read_only`: **always `true` for every judge, in every mode**.
   `git_guard` stays as the after-the-fact backstop.
-- `output_schema`: absolute path of `references/findings.schema.json` for every
-  judge **except lite** (lite stays prose to save tokens). Enforced by CLI
+- `output_schema`: absolute path of `references/findings.schema.json` for
+  **every** judge. Enforced by CLI
   (`claude --json-schema`, `codex --output-schema`, `agy --json-schema`);
   runner validates, retries once in-session on mismatch,
   and returns the parsed object as `structured`.
@@ -82,7 +82,7 @@ python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --config /abs/.raw/rou
 ```
 
 **Result** (stdout JSON): same shape as `ai-brainstorm`, plus `structured` — the
-schema-validated findings object (lite: read prose `verdict` instead). Carry
+schema-validated findings object. Carry
 `session_id` into the next round; log `duration_seconds`, `cost_usd` (`claude`)
 / `tokens` (`codex`, `agy`). Always inspect
 `git_guard.mutated_tree`. If `ok` is false, inspect `error`, `attempts`, and
@@ -161,8 +161,10 @@ scrutiny).
 - **Reviewing vs committing.** This skill reviews a *dirty* working tree on
   purpose. Do not commit on the user's behalf unless the scope is a branch or
   the user asked.
-- **Cleanup policy — do not delete full reviews.** Only **lite mode**
-  auto-deletes anything (its throwaway `reviews/.lite` dir). A **full review's**
-  `reviews/<slug>/` directory (and `full-codebase` / `dual-diff` runs) is
-  **kept** until the *user* asks to remove it. Never `rm` a `reviews/<slug>/`
-  dir on your own.
+- **Cleanup policy — auto-clean when closed.** When a review finishes cleanly
+  (all `blocker`/`important` findings are closed — `resolved` or judge-accepted
+  `rebutted`), deliver the summary in chat and delete `reviews/<slug>/` (plus
+  `reviews/` if now empty), unless the user explicitly asked to keep the review
+  files. When open `blocker`/`important` findings remain (e.g. `max_rounds`
+  reached, error, or interrupted), **keep `reviews/<slug>/`** (`state.json`,
+  `findings.json`, `.raw/`) so the review can be inspected or resumed later.

@@ -38,7 +38,7 @@
     "defaultPrompt": [
       "Run a cross-model brainstorm about this project.",
       "Have another model review my uncommitted changes.",
-      "Run a lightweight cross-model review before I commit."
+      "Have another model review this branch against main."
     ]
   }
 }

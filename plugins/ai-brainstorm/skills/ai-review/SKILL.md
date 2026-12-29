@@ -6,12 +6,12 @@ description: >-
   a clean CLI session; the live respondent fixes or rebuts findings round by
   round until no important issues remain. Use for independent review, audit,
   sign-off, pull requests, branches, uncommitted changes, or requests such as
-  "have another model review this diff". Supports full review with an auditable
-  findings ledger; lite mode for a fast, low-token pre-commit pass;
-  full-codebase mode with parallel judge specialists; and dual diff-only mode
-  with two fresh independent reviewers for critical schemas, migrations, APIs,
-  wire formats, vendored patches, or security-sensitive changes. Trigger lite
-  mode for quick/lightweight review, full-codebase mode for whole-project
+  "have another model review this diff". Uses a schema-enforced JSON findings
+  ledger and auto-cleans its runtime directory once all blocking/important
+  findings are closed; also supports full-codebase mode with parallel judge
+  specialists and dual diff-only mode with two fresh independent reviewers for
+  critical schemas, migrations, APIs, wire formats, vendored patches, or
+  security-sensitive changes. Trigger full-codebase mode for whole-project
   audits, and dual mode for two-reviewer, frozen-diff, or clean-context
   requests. Also toggles an opt-in stop-review gate (a judge reviews every turn
   that changed code before the agent may stop) on requests like "turn on the
@@ -44,12 +44,11 @@ your own model's blind spots miss. The judge starts cold (clean session, no
 memory of your reasoning) so it reviews the *code*, not your rationalizations.
 
 **Modes.**
-- **Full review (default, below):** writes `reviews/<slug>/`, supports
-  uncommitted / PR-branch / commit / paths scope, uses a schema-enforced JSON
-  findings ledger for auditable, resumable sign-off.
-- **Lite mode (`references/lite-mode.md`):** quick pre-commit polish — zero
-  curated files, prose findings list, uncommitted changes only, cheap judge,
-  `max_rounds = 2`. Same rigor and dimensions, zero paperwork.
+- **Standard diff review (default, below):** supports uncommitted / PR-branch /
+  commit / paths scope, uses a schema-enforced JSON findings ledger for
+  reliable convergence and resume, reports the outcome in chat, and auto-cleans
+  `reviews/<slug>/` once all `blocker`/`important` findings are closed (unless
+  the user asks to save a report).
 - **Full-codebase mode (`references/full-codebase-mode.md`):** audits the
   entire repo (nothing pre-existing) via parallel cross-model judge specialists.
 - **Dual diff-only mode (`references/dual-diff-mode.md`):** for critical
@@ -179,32 +178,34 @@ nits on unchanged code (re-review suppression). A hard cap (`max_rounds`, defaul
 
 ## Review directory layout
 
+Keep on-disk ceremony minimal — only what is needed for reliable convergence,
+resuming an interrupted run, and runner I/O:
+
 ```
 reviews/<slug>/
-├── review.md            # human-readable overview: scope, status, summary
-├── state.json           # machine state: round, judge agent + session id, threshold, dimensions
-├── scope.md             # the exact change under review (given to the judge each round)
+├── state.json           # machine state: round, scope, judge agent + session id, threshold, dimensions
 ├── findings.json        # the findings ledger across rounds — SOURCE OF TRUTH for convergence
-├── rounds/
-│   ├── round-1.judge.md       # judge's findings verbatim
-│   ├── round-1.respondent.md  # your fixes/rebuttals log for that round
-│   └── round-2.judge.md       # judge re-review verbatim
-├── .raw/                # run_round.py raw output + prompts (debug; script-written)
-└── review-summary.md    # ← THE DELIVERABLE
+└── .raw/                # run_round.py raw output + prompts + configs (debug; script-written)
 ```
 
 **Language policy.** All communication between you and the judge is in
 **English** — every prompt you send and every findings list, ledger, and
-question the judge returns. The `rounds/` and `.raw/` files therefore hold
-English. Only your *direct* interaction with the user follows the user's
-language: relay the judge's questions in the user's language, and write the
-user-facing curated files — `review.md`, `review-summary.md`, and the chat
-summaries — in the user's language. You are the translation boundary; translate
-user answers into English before feeding them into the next judge prompt. This
-directory is runtime output (gitignored), but **persists** — it holds the
-deliverable plus the logs and resume state, and the skill **never auto-deletes a
-full review**. It stays on disk until the *user* removes it. (Only **lite mode**
-auto-cleans its own throwaway `reviews/.lite` dir; see "Lite mode".)
+question the judge returns. `.raw/`, `state.json`, and the judge fields in
+`findings.json` therefore hold English. Only your *direct* interaction with the
+user follows the user's language: relay the judge's questions and write the
+chat summary in the user's language. You are the translation boundary;
+translate user answers into English before feeding them into the next judge
+prompt.
+
+**Cleanup policy.** This directory is runtime output (gitignored):
+- **Closed cleanly (`CLEAN`, no open `blocker`/`important`):** deliver the
+  summary in chat and **remove `reviews/<slug>/`** (and remove `reviews/` if it
+  is now empty).
+- **Not closed cleanly** (open `blocker`/`important` remain at `max_rounds`,
+  error, or interrupted): **keep `reviews/<slug>/`** (`state.json`,
+  `findings.json`, `.raw/`) so the user can inspect the open points or resume
+  later. (Only write a markdown report file if the user explicitly asks to save
+  one.)
 
 ## The turn structure
 
@@ -264,9 +265,10 @@ Tell the user what is happening between phases — a judge round takes minutes.
    missing cross-model CLI; see `references/runner-and-schema.md`). Stop only if
    no supported judge CLI is usable at all.
 5. **Create the review.** Invent a short kebab-case `slug`. Create
-   `reviews/<slug>/` with `rounds/` and `.raw/` subdirs. Write `scope.md` (the
-   exact change description handed to the judge), `state.json`, an empty
-   `findings.json`, and seed `review.md`.
+   `reviews/<slug>/.raw/`, write `state.json`, and initialize an empty
+   `findings.json`. Do not write extra overview or per-round markdown files —
+   `state.json`, `findings.json`, and `.raw/` are all that is needed during the
+   run.
 
 `state.json` shape:
 ```json
@@ -317,9 +319,9 @@ instead of blindly "fixing" it.
    Write the prompt to `.raw/round-N-judge.prompt.md`.
 2. Write the round config (see "Calling run_round.py"): **one agent** (the judge),
    `session_id: null` for round 1, the saved id thereafter. Run it.
-3. Persist: write the judge's answer (`structured`, pretty-printed) to `rounds/round-N.judge.md`
-   (header: round, duration, cost/tokens); save the returned `session_id` into
-   `state.json`; append to `review.md`.
+3. Persist: save the returned `session_id` (and updated round number) into
+   `state.json` (`run_round.py` already keeps the raw prompt, config, and judge
+   output in `.raw/`). Log duration and cost/tokens in your brief chat update.
 4. **Update `findings.json`.** Merge the runner's `structured.findings` by `id`,
    preserving history. A finding the judge confirms is resolved gets
    `status: "resolved"` with `resolved_by` naming the concrete change. A finding
@@ -346,9 +348,8 @@ nits are optional):
    - **Genuine judgment call or needs a fact only the user has** → per this
      configuration, you rebut on evidence where you can; for a true judgment call,
      surface it to the user (see below) and record their decision as authoritative.
-3. Write your per-finding actions to `rounds/round-N.respondent.md` and update
-   each finding's response fields in `findings.json` (`response.action` =
-   `fixed | rebutted | deferred`, with evidence).
+3. Update each finding's response fields in `findings.json` (`response.action`
+   = `fixed | rebutted | deferred`, with concrete evidence).
 4. If a finding needs a user decision, ask the user now (use `AskUserQuestion` for
    crisp choices), record it, and treat the answer as authoritative in the next
    judge prompt.
@@ -366,7 +367,8 @@ and a finding circle with no new evidence, that point is either decidable with
 more evidence (tell the relevant side to go get it) or a judgment call (ask the
 user). At `max_rounds`, stop and document anything still standing.
 
-Then write **`review-summary.md`** — the deliverable, in the user's language:
+Present the outcome to the user in chat (in the user's language) using this
+concise structure:
 
 ```
 # Cross-model review: <scope>
@@ -387,38 +389,40 @@ Each stated fairly, with your recommendation.
 One line per round: what the judge raised, what you did.
 ```
 
-Update `review.md` (status: finalized) and `state.json` (`status: "finalized"`).
-Present the outcome to the user in chat and point to `review-summary.md`.
+Then apply the **cleanup policy**:
+- **All `blocker`/`important` findings are closed (`CLEAN`):** delete
+  `reviews/<slug>/` (and remove `reviews/` if it is now empty, e.g.
+  `rm -rf reviews/<slug> && rmdir reviews 2>/dev/null || true`), unless the
+  user explicitly asked to keep the review files.
+- **Any `blocker`/`important` finding remains open** (stopped at `max_rounds`,
+  error, or interrupted): update `state.json` (`status: "stopped-with-open"`)
+  and **keep `reviews/<slug>/`** (`state.json`, `findings.json`, `.raw/`) so
+  the review can be inspected or resumed later.
 
 ## Calling `run_round.py` and findings schema
 
-Write `.raw/round-N.config.json` with `read_only: true` on **every** judge and
-`output_schema: "<skill-dir>/references/findings.schema.json"` (except lite
-mode), then run:
+Write `.raw/round-N.config.json` with `read_only: true` and
+`output_schema: "<skill-dir>/references/findings.schema.json"` on **every**
+judge, then run:
 
 ```bash
 python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --config /abs/.raw/round-N.config.json
 ```
 
 Read `structured` (the schema-validated `{summary, findings, verdict, questions}`
-object — never parse judge prose outside lite mode), carry `session_id` into
-re-reviews, log `duration_seconds` and `cost_usd` (`claude`) /
-`tokens` (`codex`, `agy`), and always check `git_guard.mutated_tree`. Add
+object — never parse judge prose), carry `session_id` into re-reviews, log
+`duration_seconds` and `cost_usd` (`claude`) / `tokens` (`codex`, `agy`), and
+always check `git_guard.mutated_tree`. Add
 `"response": {"action": "fixed|rebutted|deferred", "evidence": "...", "note": "..."}`
 per finding in `findings.json`.
 
 **Read `references/runner-and-schema.md`** for the full config JSON, findings
 schema example, per-CLI model/effort/auth table, and edge-case rules (cleanup
-policy: never auto-delete full `reviews/<slug>/` dirs; never commit unless
-branch scope or user asked).
+policy: auto-delete `reviews/<slug>/` once all `blocker`/`important` findings
+are closed; never commit unless branch scope or user asked).
 
 ## Alternate modes & stop-review gate
 
-- **Lite mode (quick pre-commit review):** zero curated files, prose findings
-  list (no `output_schema`), uncommitted changes only, cheap judge,
-  `max_rounds = 2`, throwaway `reviews/.lite` cleaned on exit. **Read
-  `references/lite-mode.md` before running this mode.** Templates: *Judge lite*
-  in `references/review-prompts.md`.
 - **Full-codebase mode (whole-project audit):** reviews the entire source tree
   (nothing pre-existing) by fanning out parallel cross-model judge specialists
   and re-sweeping each round. **Read `references/full-codebase-mode.md` before

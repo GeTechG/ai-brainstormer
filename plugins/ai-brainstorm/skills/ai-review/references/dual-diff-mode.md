@@ -9,15 +9,17 @@ prompt for this mode is the *Judge diff-only* template in `review-prompts.md`.
 **Why this mode exists.** Reviewers who receive *only the diff* in a *clean
 context* — no author context, no rationalizations — have caught real
 use-after-free and logic bugs that compiled and looked plausible. The standard
-judge reviews the live repo in one resumed session; that is fine for lite and
-ordinary diffs, but the resumed session gradually absorbs the respondent's
+judge reviews the live repo in one resumed session; that is fine for ordinary
+diffs, but the resumed session gradually absorbs the respondent's
 framing and rebuttals — exactly the channel a plausible-looking bug rides in on.
 On a critical slice that channel is removed entirely, and the review is doubled:
 **two independent reviewers, and divergence between their verdicts is itself a
 signal.**
 
-This mode keeps the full flow's ceremony (a `reviews/<slug>/` record, the JSON
-findings ledger, the same scope shapes) but changes two things fundamentally:
+This mode keeps the standard flow's mechanics (a lean `reviews/<slug>/` runtime
+dir with `state.json`, `findings.json`, and `.raw/`, the JSON findings ledger,
+the same scope shapes, and auto-cleanup when all `blocker`/`important` findings
+close) but changes two things fundamentally:
 
 1. **The reviewers receive only the diff — nothing else, ever.** Each round you
    freeze the scope's diff (`scope.diff_cmd`) and paste it verbatim into the
@@ -121,31 +123,35 @@ accordingly:
 
 1. **Setup.** Confirm the scope shape and that this is a critical slice worth
    the doubled cost. Pick the pair (default `codex` + `claude`); preflight
-   (`run_round.py --check`). Create `reviews/<slug>/` with the `reviewers`
-   `state.json` above, `scope.md`, empty `findings.json`, seed `review.md`.
-2. **Investigate your own change first** — same as Phase 1 of the full flow.
+   (`run_round.py --check`). Create `reviews/<slug>/.raw/`, write the
+   `reviewers` `state.json` above, and initialize an empty `findings.json`.
+2. **Investigate your own change first** — same as Phase 1 of the standard flow.
 3. **Freeze the diff.** Run `scope.diff_cmd` and save the output verbatim to
-   `rounds/round-N.diff`. Both prompts embed this exact text. If the diff is too
+   `.raw/round-N.diff`. Both prompts embed this exact text. If the diff is too
    large for a prompt, split it by file groups and run one pair per chunk (note
-   the chunking in `review.md`); or shrink the scope.
+   the chunking in `state.json` and the summary); or shrink the scope.
 4. **Reviewer round.** Build both prompts from the *Judge diff-only* template —
    byte-identical except `{ID_PREFIX}` — write them to
    `.raw/round-N-reviewer-A.prompt.md` / `-B.prompt.md`, and run **one config
-   with both agents**, `session_id: null` for each, every round. Persist each
-   verdict to `rounds/round-N.reviewer-A.judge.md` / `-B.judge.md`; merge both
-   ledgers into `findings.json`; check `git_guard.mutated_tree`.
+   with both agents**, `session_id: null` for each, every round. Merge both
+   `structured` ledgers into `findings.json` (raw outputs are already in `.raw/`);
+   check `git_guard.mutated_tree`.
 5. **Compare.** Mark consensus findings, note divergence (see above). If the
    verdicts diverge, tell the user now — do not wait for finalize.
-6. **Respondent round.** Fix or rebut per the full flow's Phase 3, with the
-   rebuttal semantics above. Log to `rounds/round-N.respondent.md`.
+6. **Respondent round.** Fix or rebut per the standard flow's Phase 3, with the
+   rebuttal semantics above. Record actions in `findings.json`.
 7. **Next round.** Regenerate the diff (your fixes are in it now) and go back to
    step 3 with a **new fresh pair**. Convergence: **both** reviewers return
    `CLEAN` (no open blocker/important from either) **in the same round**, or
    `max_rounds` is hit — then stop and document what stands, including any
    unresolved divergence.
-8. **Finalize.** Same `review-summary.md` deliverable as the full flow, plus a
-   short **"Agreement"** section: what both caught, what only one caught, and
-   any verdict divergence with what it signaled.
+8. **Finalize.** Deliver the standard summary in chat, plus a short
+   **"Agreement"** section: what both caught, what only one caught, and any
+   verdict divergence with what it signaled. Apply the standard cleanup policy:
+   remove `reviews/<slug>/` (and empty `reviews/`) when both reviewers return
+   `CLEAN` with no open `blocker`/`important`; keep `reviews/<slug>/` if open
+   findings or unresolved divergence remain (or the user asked to keep the
+   files).
 
 ## Cost
 

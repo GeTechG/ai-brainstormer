@@ -5,8 +5,10 @@ change — "audit the whole project", "review all the code".
 The judge prompts for this mode are the *Judge specialist* templates in
 `review-prompts.md`.
 
-This mode keeps the full flow's ceremony (a `reviews/<slug>/` record, a JSON
-findings ledger, resumable rounds) but changes two things fundamentally:
+This mode keeps the standard flow's mechanics (a lean `reviews/<slug>/` runtime
+dir with `state.json`, `findings.json`, and `.raw/`, a JSON findings ledger,
+resumable rounds, and auto-cleanup when all `blocker`/`important` findings
+close) but changes two things fundamentally:
 
 1. **Scope is the whole tree, and nothing is "pre-existing".** There is no
    introduced-vs-pre-existing split — every real problem you can ground in
@@ -58,9 +60,9 @@ own agent and session, scoped to one area. Decide granularity from repo size
   **additional sequential `run_round.py` invocations** (batches) within the same
   round. You fix only *after every batch of a round finishes*, so batching never
   races the git-guard.
-- **Log what you did not cover.** If you cap areas or specialists, say so in
-  `review.md` and the summary — silent truncation reads as "audited everything"
-  when it wasn't.
+- **Log what you did not cover.** If you cap areas or specialists, record it in
+  `state.json` and the chat summary — silent truncation reads as "audited
+  everything" when it wasn't.
 
 ## state.json for full-codebase
 
@@ -111,36 +113,38 @@ the merged ledger: no `open` blocker/important from **any** specialist.
    **smartest / most capable model (and high reasoning effort) available** in
    that CLI (see `references/runner-and-schema.md`), and disclose the weaker
    model diversity (and higher cost) to the user. Invent a
-   `slug`, create `reviews/<slug>/`, write `scope.md` (whole-codebase scope), the
-   `specialists` `state.json`, an empty `findings.json`, and seed `review.md`.
+   `slug`, create `reviews/<slug>/.raw/`, write the `specialists` `state.json`,
+   and initialize an empty `findings.json`.
    **Warn on cost:** N specialists × rounds × areas CLI runs — tell the user the
    rough multiplier and let them cap N, areas, or `max_rounds`.
 2. **Investigate the codebase yourself first** (`git ls-files`, read the main
-   modules) — enough to fix and to rebut, same as Phase 1 of the full flow.
+   modules) — enough to fix and to rebut, same as Phase 1 of the standard flow.
 3. **Specialist round.** Build one prompt per specialist from the *Judge
    specialist — round 1 (full-codebase)* template (its dimension slice + its
    area), write each to `.raw/round-N-<name>.prompt.md`, and put a batch's
    specialists in one config (`session_id: null` in round 1; saved ids after).
    Run `run_round.py`; repeat for further batches if area-chunked. Map each
-   result back by `name`: persist its verdict to `rounds/round-N.<name>.judge.md`,
-   save its `session_id` into `state.json`, and merge its ledger into
-   `findings.json`. Inspect `git_guard.mutated_tree` on **every** invocation.
+   result back by `name`: save its `session_id` into `state.json` and merge its
+   `structured` ledger into `findings.json` (raw outputs are already in `.raw/`).
+   Inspect `git_guard.mutated_tree` on **every** invocation.
 4. **Respondent round (fix sequentially).** For every `open` blocker/important in
    the merged ledger: confirm it at the cited `file:line` — **a finding grounded
    there is treated as real and you fix it; that confirmation is the gate, there
    is no separate user-approval step.** Fix minimally in the project's style, one
    finding at a time in the single working tree. Rebut on evidence where a finding
    is wrong (do not cave); surface a genuine judgment call to the user. Record
-   actions in `rounds/round-N.respondent.md` and `findings.json`.
+   actions in `findings.json`.
 5. **Re-sweep round.** Resume each specialist's session with the *Judge specialist
    — re-review (full-codebase re-sweep)* template: it re-checks its prior findings
    (resolved / still-open / rebutted) **and** raises any new real
    blocker/important it now sees in its slice. Unlike diff-mode re-review, this is
    a genuine full re-sweep — that is the whole point of full-codebase. Back to
    step 4 until convergence or `max_rounds`.
-6. **Finalize.** Same `review-summary.md` deliverable as the full flow, plus one
-   line naming which specialists ran, over which areas, and anything left
-   uncovered.
+6. **Finalize.** Deliver the standard summary in chat, plus one line naming
+   which specialists ran, over which areas, and anything left uncovered. Apply
+   the standard cleanup policy: remove `reviews/<slug>/` (and empty `reviews/`)
+   when all `blocker`/`important` findings are closed; keep `reviews/<slug>/`
+   if open findings remain or the user asked to keep the files.
 
 ## Cost
 

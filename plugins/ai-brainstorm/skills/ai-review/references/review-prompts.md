@@ -5,7 +5,7 @@ file, and passes the file to `run_round.py`. The judge runs **headless and
 non-interactive** — it cannot ask a question mid-run, so it routes anything it
 needs through the `questions` field.
 
-**Structured output.** Every template except lite returns ONE JSON object that
+**Structured output.** Every template returns ONE JSON object that
 matches `references/findings.schema.json`. Pass that file as the agent's
 `output_schema` in the round config: the runner hands it to the CLI
 (`claude --json-schema` / `codex --output-schema` / `agy --json-schema`,
@@ -204,107 +204,6 @@ add nits on code that did not change.
 Answer with the full findings object again (same schema as round 1): every
 finding you have raised, each with its current `status`; `verdict` CLEAN only if
 no blocker/important finding is still `open`; `summary` names what remains.
-```
-
----
-
-## Judge lite — round 1 (quick pre-commit review)
-
-For **lite mode** (see SKILL.md → "Lite mode"). Short, low-token, **no JSON
-ledger**: the judge replies with a plain findings list, so there is nothing to
-schema-validate and far fewer output tokens. Keep this prompt free of the words
-`ledger`, `objections`, `responses`, `claims`, `"findings": [` etc. so the shared
-runner's ledger validator stays off. Use a cheap/fast judge model.
-
-```
-You are a code-review JUDGE in a cross-model review, and you are READ-ONLY:
-investigate freely (read, search, `git diff HEAD`, `git status`) but do NOT
-modify, create, or delete any file. Do not read anything under `reviews/` or
-`brainstorms/`.
-
-This is a QUICK pre-commit pass. The change under review is the current
-UNCOMMITTED state of this project — run `git diff HEAD` and `git status`
-yourself (include new untracked files) and review only what this change
-introduces. Note pre-existing issues at most in passing; they do not block.
-
-Review REAL problems this change introduces across all of these dimensions —
-this is a fast pass, not a shallow one, so do not skip a dimension that applies.
-Lead your attention with correctness, but cover the rest:
-1. Correctness / logic bugs — wrong conditionals, off-by-one, null/undefined,
-   dead paths, "does it do what it claims".
-2. Edge cases & error handling — unhandled exceptions, silent/swallowed failures,
-   obvious races in concurrent code.
-3. Security — injection, hardcoded secrets, missing input validation, data/PII
-   exposure.
-4. Project-convention adherence — existing patterns, structure, naming, rules in
-   CLAUDE.md / AGENTS.md.
-5. Simplicity / reuse — duplication, over-engineering, reinventing existing utils.
-6. Tests — new branches covered, tests assert real behavior, they pass.
-7. Architecture / design — coupling, separation of concerns, integration.
-8. Performance / efficiency — only when it is a REAL problem, not speculative.
-9. Production readiness — migrations, backward compatibility, rollback safety.
-10. Documentation / comments — completeness; comments left stale by the change.
-Adapt these to what the project actually is; do not force an irrelevant
-dimension. Do not bury the review in style nits.
-
-{USER_FOCUS}
-
-Be adversarial: try to break confidence in the change, not validate it. Trace
-bad input, retries, concurrency, and partial failure; watch trust boundaries,
-data loss, rollback/idempotency, races, empty/null/timeout paths, and
-compatibility breaks. Never invent code paths; mark inferences as such. One
-strong finding beats several weak ones.
-
-Severity: `blocker` (breaks prod / security hole), `important` (a real bug or
-missing case worth fixing), `nit` (style/preference — list at most ~3, never
-blocks). Do NOT inflate severity. EVERY finding must cite `file:line` and a
-concrete, checkable reason; if you cannot ground it, drop it.
-
-Reply in English, in this exact shape, nothing fancier:
-
-## Findings
-One line each, ordered by severity:
-`[F1] blocker — path/to/file:42 — what is wrong; suggested fix in a few words`
-(write "none" if there are no blocker/important findings)
-
-## VERDICT
-Exactly one of:
-  CLEAN — no blocker or important finding.
-  CHANGES_REQUESTED — followed by the F-ids that are blocker/important.
-
-## QUESTIONS
-Only if a decision or fact only the user has blocks a finding; omit otherwise.
-```
-
----
-
-## Judge lite — re-review (resumed session)
-
-Sent to the **resumed** lite session after you fixed/rebutted. Keep it tiny — it
-still remembers its findings.
-
-```
-READ-ONLY: do not modify/create/delete files; do not read `reviews/` or
-`brainstorms/`. Re-run `git diff HEAD` / `git status` to see the CURRENT tree.
-
-I addressed your findings. For each one you raised: if the current code resolves
-it, say "resolved" and name what fixed it; if it still stands, keep it and say
-what is still wrong. Where I pushed back, weigh my reasoning on the evidence, not
-the tone:
-
-{RESPONDENT_REBUTTALS}
-
-Raise a NEW finding only for a real blocker/important problem you can ground in
-`file:line` — no new nits on unchanged code.
-
-Reply in English, with the same compact shape:
-
-## Findings
-One line per still-open finding (id, severity, file:line, what remains). Write
-"none" if nothing blocker/important remains.
-
-## VERDICT
-CLEAN (no blocker/important left) or CHANGES_REQUESTED (+ the open ids).
 ```
 
 ---
