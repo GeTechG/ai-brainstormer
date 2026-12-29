@@ -6,7 +6,8 @@ default. More peers increase the amount of exchanged text quadratically.
 Budget for closing stances and a fresh audit. Initialize `deliberation.json`
 with `{"version":1,"options":[],"claims":[],"positions":[]}`.
 
-1. Run the same independent study for each peer (`ledger: null`). Assign
+1. After any shared [round 0](../SKILL.md#optional-round-0), run the same
+   independent study for each peer (`ledger: null`). Assign
    neutral labels P1, P2, … in state. Map the initial positions to option ids
    without inventing disagreement. Identify the claims that decide between
    them. Withhold model names from other peers.
@@ -25,8 +26,10 @@ with `{"version":1,"options":[],"claims":[],"positions":[]}`.
    Empty records, missing peers and the cap cannot establish convergence.
    Ask each peer for a **final stance** with `ledger: "stance"`. Verify its
    references against the merged record.
-5. Give a fresh session the initial study, then paste the full stances and
-   ledger for an independent audit (`ledger: null` for both calls). Ask which
+5. Give a fresh session the initial study. For an implementation plan use
+   the [builder check](prompt-templates.md#builder-check) on a standalone
+   draft as its first task instead. Only then resume it with the full stances
+   and ledger for an independent audit (`ledger: null` for both calls). Ask which
    conclusions are unsupported or ignore unresolved claims. Carry audit
    failures into open points. Respect the user's overall call limit and name
    any skipped checks.

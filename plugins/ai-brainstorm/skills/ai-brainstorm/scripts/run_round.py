@@ -18,6 +18,7 @@ Why a script and not raw Bash from the orchestrator:
 
 USAGE
   python3 run_round.py --config <round-config.json>   # run a round
+  python3 run_round.py --config <round-config.json> --fingerprint  # no agents
   python3 run_round.py --check                        # preflight CLIs + auth
   python3 run_round.py --check --cli claude --cli codex  # just these CLIs
   python3 run_round.py --check --probe-claude         # opt in to paid test
@@ -28,6 +29,8 @@ ROUND CONFIG JSON
   "raw_dir":     "/abs/path/.../<slug>/.raw",  # debug logs go here
   "timeout_seconds": 1800,                 # per-agent wall-clock cap
   "round": 1,
+  "scope": {"mode":"branch","base":"main","branch":"HEAD"},  # optional review scope
+  "expected_fingerprint": "sha256:...",    # only when reusing same-snapshot work
   "agents": [
     {"name": "claude", "cli": "claude", "model": null, "effort": null,
      "session_id": null, "prompt_file": "/abs/prompt-claude.md"},
@@ -138,14 +141,16 @@ def _run(cmd, cwd, stdin_text, timeout):
     return proc.returncode, stdout or "", stderr or "", time.time() - start, timed_out
 
 
-def _iter_json_lines(text):
+def _iter_json_lines(text, *, strict=False):
     """Yield every parseable JSON object found line-by-line in text."""
     for line in text.splitlines():
         line = line.strip()
         if line.startswith("{"):
             try:
-                yield json.loads(line)
-            except Exception:
+                # Native structured_output is already an object in the
+                # transport. A normal decode would silently lose duplicate keys.
+                yield json.loads(line, object_pairs_hook=_unique_object if strict else None)
+            except json.JSONDecodeError:
                 continue
 
 
@@ -166,17 +171,32 @@ def _last_json_object(text):
     return found
 
 
-def _fenced_json_objects(text):
-    """Yield parseable JSON objects from fenced ```json blocks."""
-    for match in re.finditer(r"```(?:json)?\s*(.*?)```", text,
-                             re.DOTALL | re.IGNORECASE):
-        raw = match.group(1).strip()
-        if not raw:
-            continue
-        try:
-            yield json.loads(raw)
-        except Exception:
-            continue
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key: %s" % key)
+        result[key] = value
+    return result
+
+
+def _ledger_object(text):
+    """Require one fenced ledger. Allow prose and other code samples."""
+    blocks = []
+
+    def collect(match):
+        label, body = match.groups()
+        if label.lower() == "json" or (not label and body.lstrip().startswith(("{", "["))):
+            blocks.append(body)
+        return ""
+
+    prose = re.sub(r"^[ \t]*```([^\s`]*)[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*\r?$",
+                   collect, text, flags=re.MULTILINE | re.DOTALL)
+    if not blocks:
+        raise ValueError("missing fenced JSON block")
+    if len(blocks) != 1 or re.search(r'```json|\{\s*"[^"]+"\s*:', prose, re.I):
+        raise ValueError("ambiguous answer: return exactly one JSON ledger")
+    return json.loads(blocks[0], object_pairs_hook=_unique_object)
 
 
 def _schema_errors(value, schema, path="$"):
@@ -276,22 +296,19 @@ def _parse_structured(verdict, schema, required_ids=()):
     as a fallback for prompt-only enforcement, a fenced JSON block.
     """
     text = (verdict or "").strip()
-    candidates = []
+    # A fallback fence can have a short prose introduction. Never select
+    # a winning candidate from several answers, even if only one validates.
+    match = re.fullmatch(r"[^`{}\[\]]*```(?:json)?\s*(.*?)```", text, re.I | re.S)
     try:
-        candidates.append(json.loads(text))
-    except Exception:
-        pass
-    candidates.extend(_fenced_json_objects(text))
-    if not candidates:
+        obj = json.loads(match.group(1) if match else text, object_pairs_hook=_unique_object)
+    except json.JSONDecodeError:
         return None, "answer is not JSON"
-    error = None
-    for obj in candidates:
-        error = _schema_errors(obj, schema)
-        if not error and schema.get("title") == "ai-review findings":
-            error = _check_findings(obj, required_ids)
-        if error is None:
-            return obj, None
-    return None, error
+    except ValueError as exc:
+        return None, str(exc)
+    error = _schema_errors(obj, schema)
+    if not error and schema.get("title") == "ai-review findings":
+        error = _check_findings(obj, required_ids)
+    return (None, error) if error else (obj, None)
 
 
 def _schema_retry_prompt(previous_verdict, validation_error, schema):
@@ -299,8 +316,9 @@ def _schema_retry_prompt(previous_verdict, validation_error, schema):
 <previous_answer>
 %s
 </previous_answer>
-Return only JSON matching the schema. Preserve evidence and outstanding
-issues. Report incomplete coverage when necessary.
+Return exactly one JSON object matching the schema. Preserve evidence and
+outstanding issues. Report incomplete coverage if conflicting verdicts
+cannot be reconciled from the available evidence.
 %s
 """ % (validation_error, previous_verdict, json.dumps(schema, separators=(",", ":")))
 
@@ -338,107 +356,94 @@ def _nonempty(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def _validate_stance(verdict):
-    for obj in _fenced_json_objects(verdict):
-        if not isinstance(obj, dict) or "recommended_option" not in obj:
-            continue
-        for key in ("agent", "recommended_option"):
-            if not _nonempty(obj.get(key)):
-                return "missing stance " + key
-        for key in ("supporting_claims", "cross_side_claims", "dissents_from", "unresolved_at_close"):
-            ids = obj.get(key)
-            if not isinstance(ids, list) or not all(map(_nonempty, ids)):
-                return "expected an array of ids for " + key
-        if not isinstance(obj.get("is_synthesis"), bool):
-            return "missing boolean is_synthesis"
-        if obj["is_synthesis"] and len(set(obj["cross_side_claims"])) < 2:
-            return "synthesis needs distinct accepted claims from multiple sides"
-        if not obj["supporting_claims"] and not obj["unresolved_at_close"]:
-            return "cite supporting or unresolved claims"
-        return None
-    return "missing fenced JSON final stance"
+def _validate_stance(obj):
+    for key in ("agent", "recommended_option"):
+        if not _nonempty(obj.get(key)):
+            return "missing stance " + key
+    for key in ("supporting_claims", "cross_side_claims", "dissents_from", "unresolved_at_close"):
+        ids = obj.get(key)
+        if not isinstance(ids, list) or not all(map(_nonempty, ids)):
+            return "expected an array of ids for " + key
+    if not isinstance(obj.get("is_synthesis"), bool):
+        return "missing boolean is_synthesis"
+    if obj["is_synthesis"] and len(set(obj["cross_side_claims"])) < 2:
+        return "synthesis needs distinct accepted claims from multiple sides"
+    if not obj["supporting_claims"] and not obj["unresolved_at_close"]:
+        return "cite supporting or unresolved claims"
+    return None
 
 
-def _validate_deliberation_block(verdict):
-    """Validate the composite symmetric-deliberation ledger.
-
-    Unlike the objection/response ledgers (one top-level array), this ledger
-    carries three arrays — options, claims, positions — in one fenced JSON
-    block. All three must be present and every item must carry its required
-    keys, so the orchestrator's machine convergence check (every
-    decision_critical claim resolved, no suspect_flip) has the fields it needs.
-    """
-    for obj in _fenced_json_objects(verdict):
-        if not isinstance(obj, dict):
-            continue
-        if not all(key in obj for key in _DELIBERATION_SCHEMAS):
-            continue
-        for key, required in _DELIBERATION_SCHEMAS.items():
-            value = obj.get(key)
-            if not isinstance(value, list):
-                return "`%s` is not an array" % key
-            for idx, item in enumerate(value):
-                if not isinstance(item, dict):
-                    return "%s[%d] is not an object" % (key, idx)
-                missing = [k for k in required if k not in item]
-                if missing:
-                    return "%s[%d] missing %s" % (key, idx, ", ".join(missing))
-            if key != "positions":
-                error = _check_ids(value, ())
-                if error:
-                    return error
-        for claim in obj["claims"]:
-            if not isinstance(claim["decision_critical"], bool) or not isinstance(claim["challenged_by"], list):
-                return "invalid decision_critical or challenged_by"
-            status = claim["status"]
-            if status not in ("open", "accepted", "rejected", "unresolved"):
-                return "invalid claim status"
-            if status == "accepted" and claim["challenged_by"]:
-                return "cannot accept an outstanding challenge"
-            if (claim["decision_critical"] and status in ("accepted", "rejected")
-                    and not _nonempty(claim["resolution_evidence"])):
-                return "critical resolution needs evidence"
-        return None
-    return ("missing fenced JSON block with top-level `options`, `claims`, and "
-            "`positions` arrays")
+def _validate_deliberation_block(obj):
+    if not all(key in obj for key in _DELIBERATION_SCHEMAS):
+        return "expected `options`, `claims`, and `positions` arrays"
+    for key, required in _DELIBERATION_SCHEMAS.items():
+        value = obj.get(key)
+        if not isinstance(value, list):
+            return "`%s` is not an array" % key
+        for idx, item in enumerate(value):
+            if not isinstance(item, dict):
+                return "%s[%d] is not an object" % (key, idx)
+            missing = [k for k in required if k not in item]
+            if missing:
+                return "%s[%d] missing %s" % (key, idx, ", ".join(missing))
+        if key != "positions":
+            error = _check_ids(value, ())
+            if error:
+                return error
+    for claim in obj["claims"]:
+        if not isinstance(claim["decision_critical"], bool) or not isinstance(claim["challenged_by"], list):
+            return "invalid decision_critical or challenged_by"
+        status = claim["status"]
+        if status not in ("open", "accepted", "rejected", "unresolved"):
+            return "invalid claim status"
+        if status == "accepted" and claim["challenged_by"]:
+            return "cannot accept an outstanding challenge"
+        if (claim["decision_critical"] and status in ("accepted", "rejected")
+                and not _nonempty(claim["resolution_evidence"])):
+            return "critical resolution needs evidence"
+    return None
 
 
 def _validate_ledger_block(verdict, expected, required_ids=()):
     """Return None when the expected fenced JSON ledger block is valid."""
     if not expected:
         return None
+    try:
+        obj = _ledger_object(verdict)
+    except ValueError as exc:
+        return str(exc)
+    if not isinstance(obj, dict):
+        return "expected a JSON ledger object"
     if expected == "stance":
-        return _validate_stance(verdict)
+        return _validate_stance(obj)
     if expected == "deliberation":
-        return _validate_deliberation_block(verdict)
+        return _validate_deliberation_block(obj)
     required = ("id", "claim", "required_evidence", "severity", "status")
     if expected == "responses":
         required = ("id", "response", "evidence", "answer_change")
 
-    for obj in _fenced_json_objects(verdict):
-        value = obj.get(expected) if isinstance(obj, dict) else None
-        if not isinstance(value, list):
-            continue
-        for idx, item in enumerate(value):
-            if not isinstance(item, dict):
-                return "%s[%d] is not an object" % (expected, idx)
-            missing = [key for key in required if key not in item]
-            if missing:
-                return "%s[%d] missing %s" % (
-                    expected, idx, ", ".join(missing))
-            if not all(_nonempty(item[key]) for key in required):
-                return "empty or non-string field in %s[%d]" % (expected, idx)
-            if expected == "responses":
-                if item["response"] not in ("conceded", "rebutted"):
-                    return "invalid response"
-            else:
-                if item["status"] not in ("open", "closed") or item["severity"] not in ("high", "medium", "low"):
-                    return "invalid objection status or severity"
-                if item["status"] == "closed" and not all(
-                        _nonempty(item.get(k)) for k in ("closed_by", "closure_evidence")):
-                    return "closed objection needs closed_by and closure_evidence"
-        return _check_ids(value, required_ids)
-    return "missing fenced JSON block with top-level `%s` array" % expected
+    value = obj.get(expected)
+    if not isinstance(value, list):
+        return "missing fenced JSON block with top-level `%s` array" % expected
+    for idx, item in enumerate(value):
+        if not isinstance(item, dict):
+            return "%s[%d] is not an object" % (expected, idx)
+        missing = [key for key in required if key not in item]
+        if missing:
+            return "%s[%d] missing %s" % (
+                expected, idx, ", ".join(missing))
+        if not all(_nonempty(item[key]) for key in required):
+            return "empty or non-string field in %s[%d]" % (expected, idx)
+        if expected == "responses":
+            if item["response"] not in ("conceded", "rebutted"):
+                return "invalid response"
+        else:
+            if item["status"] not in ("open", "closed") or item["severity"] not in ("high", "medium", "low"):
+                return "invalid objection status or severity"
+            if item["status"] == "closed" and not all(
+                    _nonempty(item.get(k)) for k in ("closed_by", "closure_evidence")):
+                return "closed objection needs closed_by and closure_evidence"
+    return _check_ids(value, required_ids)
 
 
 def _ledger_retry_prompt(previous_verdict, validation_error, expected):
@@ -489,7 +494,7 @@ def _extract_text_from_content(content):
     return "".join(parts)
 
 
-def _parse_claude_stream(stdout):
+def _parse_claude_stream(stdout, want_structured=False):
     """Best-effort parser for `claude --output-format stream-json`.
 
     Claude Code stream events have changed over time, so this accepts both the
@@ -504,7 +509,7 @@ def _parse_claude_stream(stdout):
     text_parts = []
     assistant_text = ""
 
-    for ev in _iter_json_lines(stdout):
+    for ev in _iter_json_lines(stdout, strict=want_structured):
         if ev.get("session_id"):
             session_id = ev["session_id"]
         if isinstance(ev.get("usage"), dict):
@@ -583,7 +588,12 @@ def run_claude(agent, project_dir, prompt_text, timeout):
 
     code, out, err, secs, timed_out = _run(cmd, project_dir, prompt_text, timeout)
 
-    obj, verdict, session_id, usage, cost_usd = _parse_claude_stream(out)
+    try:
+        obj, verdict, session_id, usage, cost_usd = _parse_claude_stream(
+            out, want_structured=bool(agent.get("_schema_text")))
+    except ValueError as exc:
+        return _result(agent, code, secs, timed_out, out, err, ok=False, verdict="",
+                       session_id=agent.get("session_id"), cost_usd=None, error=str(exc))
     if agent.get("_schema_text") and obj and obj.get("structured_output") is not None:
         data = obj["structured_output"]
         verdict = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
@@ -862,7 +872,7 @@ def _parse_agy_stream(stdout, want_structured=False):
     step_order = []
     step_texts = {}
 
-    for ev in _iter_json_lines(stdout):
+    for ev in _iter_json_lines(stdout, strict=want_structured):
         cid = ev.get("conversation_id")
         if isinstance(cid, str) and cid:
             session_id = cid
@@ -945,8 +955,12 @@ def run_agy(agent, project_dir, prompt_text, timeout):
     code, out, err, secs, timed_out = _run(cmd, project_dir, stdin_payload, timeout)
 
     want_structured = bool(agent.get("output_schema"))
-    obj, verdict, session_id, usage = _parse_agy_stream(
-        out, want_structured=want_structured)
+    try:
+        obj, verdict, session_id, usage = _parse_agy_stream(
+            out, want_structured=want_structured)
+    except ValueError as exc:
+        return _result(agent, code, secs, timed_out, out, err, ok=False, verdict="",
+                       session_id=agent.get("session_id"), cost_usd=None, error=str(exc))
     if obj is None and not verdict:
         tail = (err or out)[-600:].strip()
         return _result(agent, code, secs, timed_out, out, err, ok=False,
@@ -1445,57 +1459,71 @@ def tree_snapshot(root, raw_dir=None):
     return {"entries": entries, "head": head}
 
 
-def _status_paths(project_dir, raw_dir):
-    root = _git_root(project_dir)
-    if not root:
-        return None, None
-    try:
-        return root, tree_snapshot(root, raw_dir)
-    except (OSError, subprocess.SubprocessError, KeyError, IndexError):
-        return root, None
+def _scope_refs(root, scope):
+    """Bind a review to the commits behind its potentially moving refs."""
+    refs = {}
+    for key in ("base", "branch", "commit"):
+        ref = scope.get(key)
+        if ref is None:
+            continue
+        if not _nonempty(ref):
+            raise ValueError("invalid scope ref: " + key)
+        result = subprocess.run(["git", "-C", root, "rev-parse", "--verify",
+                                 "--end-of-options", ref + "^{commit}"],
+                                capture_output=True, text=True, timeout=30)
+        if result.returncode:
+            raise ValueError("cannot resolve scope ref: " + key)
+        refs[key] = result.stdout.strip()
+    return refs
+
+
+def _fingerprint(cfg, root, snapshot):
+    """Ignore the respondent's bookkeeping only when comparing across calls."""
+    project = os.path.realpath(cfg["project_dir"])
+    raw = os.path.realpath(cfg["raw_dir"])
+    entries = snapshot["entries"].copy()
+    parts = os.path.relpath(raw, project).split(os.sep)
+    if len(parts) == 3 and parts[0] == "reviews" and parts[2] == ".raw":
+        for name in ("state.json", "findings.json"):
+            entries.pop(os.path.relpath(os.path.join(os.path.dirname(raw), name), root), None)
+    data = dict(snapshot, entries=entries, root=root, project=project, scope=cfg.get("scope"))
+    return "sha256:" + hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
 def git_guard_before(cfg):
-    project_dir = cfg["project_dir"]
-    raw_dir = cfg["raw_dir"]
-    root, entries = _status_paths(project_dir, raw_dir)
+    root = _git_root(cfg["project_dir"])
+    unavailable = {"available": False, "mutated_tree": None, "git_root": root,
+                   "fingerprint": None}
     if root is None:
-        return {
-            "available": False,
-            "mutated_tree": None,
-            "warning": "mutation detection unavailable: project_dir is not inside a git worktree",
-        }
-    if entries is None:
-        return {
-            "available": False,
-            "mutated_tree": None,
-            "git_root": root,
-            "warning": "mutation detection unavailable: could not read git status",
-        }
-    return {"available": True, "git_root": root, "before": entries}
+        return dict(unavailable, warning="mutation detection unavailable: not in a git worktree")
+    try:
+        snapshot = tree_snapshot(root, cfg["raw_dir"])
+        snapshot["refs"] = _scope_refs(root, cfg.get("scope", {}))
+    except (OSError, subprocess.SubprocessError, KeyError, IndexError, ValueError) as exc:
+        return dict(unavailable, warning="cannot snapshot review scope: %s" % exc)
+    return {"available": True, "git_root": root, "before": snapshot,
+            "fingerprint": _fingerprint(cfg, root, snapshot)}
 
 
 def git_guard_after(cfg, before):
     if not before.get("available"):
         return before
-    root, after = _status_paths(cfg["project_dir"], cfg["raw_dir"])
-    if after is None:
-        return {
-            "available": False,
-            "mutated_tree": None,
-            "git_root": before.get("git_root") or root,
-            "warning": "mutation detection unavailable: could not read git status after round",
-        }
-    old, new = before["before"]["entries"], after["entries"]
-    revision_changed = before["before"]["head"] != after["head"]
+    current = git_guard_before(cfg)
+    if not current["available"]:
+        return current
+    first, last = before["before"], current["before"]
+    old, new = first["entries"], last["entries"]
+    mutated = first != last or before["git_root"] != current["git_root"]
     return {
         "available": True,
-        "git_root": root,
-        "mutated_tree": old != new or revision_changed or root != before["git_root"],
+        "git_root": current["git_root"],
+        "mutated_tree": mutated,
+        "fingerprint": None if mutated else before["fingerprint"],
         "before_dirty": bool(old),
         "added_or_changed": sorted(p for p in new if new[p] != old.get(p)),
         "removed_or_reverted": sorted(old.keys() - new.keys()),
-        "head_changed": revision_changed,
+        "head_changed": first["head"] != last["head"],
+        "refs_changed": first["refs"] != last["refs"],
         "note": "Snapshot excludes ignored files and runner logs. Submodule contents are not hashed.",
     }
 
@@ -1520,6 +1548,8 @@ def validate_raw_dir(project_dir, raw_dir):
 def main():
     ap = argparse.ArgumentParser(description="Run one round of an AI brainstorm.")
     ap.add_argument("--config", help="path to round config JSON")
+    ap.add_argument("--fingerprint", action="store_true",
+                    help="with --config, check the current snapshot without calling agents")
     ap.add_argument("--check", action="store_true",
                     help="verify the CLIs are installed and authenticated")
     ap.add_argument("--cli", choices=CLIS, action="append",
@@ -1544,6 +1574,23 @@ def main():
         print(json.dumps({"ok": False, "error": raw_dir_error}, ensure_ascii=False))
         return 1
 
+    if not isinstance(cfg.get("scope", {}), dict):
+        print(json.dumps({"ok": False, "error": "scope must be an object"}))
+        return 1
+
+    guard_before = git_guard_before(cfg)
+    pinned = "expected_fingerprint" in cfg
+    mismatch = pinned and (not guard_before["available"] or
+                           guard_before["fingerprint"] != cfg["expected_fingerprint"])
+    if args.fingerprint or mismatch or ("scope" in cfg and not guard_before["available"]):
+        public = {k: v for k, v in guard_before.items() if k != "before"}
+        out = {"ok": guard_before["available"] and not mismatch, "git_guard": public,
+               "results": [], "round": cfg.get("round")}
+        if not out["ok"]:
+            out["error"] = public.get("warning") or "review fingerprint changed: recheck the current scope"
+        print(json.dumps(out, indent=2))
+        return 0 if out["ok"] else 1
+
     os.makedirs(cfg["raw_dir"], exist_ok=True)
     agents = cfg["agents"]
     if not agents:
@@ -1560,15 +1607,14 @@ def main():
                      % (cfg.get("round", "?"), len(agents)))
     sys.stderr.flush()
 
-    guard_before = git_guard_before(cfg)
-
     with ThreadPoolExecutor(max_workers=len(agents)) as pool:
         results = list(pool.map(lambda a: run_agent(a, cfg), agents))
 
     git_guard = git_guard_after(cfg, guard_before)
 
     out = {
-        "ok": all(r["ok"] for r in results) and not git_guard["mutated_tree"],
+        "ok": (all(r["ok"] for r in results) and not git_guard["mutated_tree"]
+               and (git_guard["available"] or not guard_before["available"])),
         "round": cfg.get("round"),
         "git_guard": git_guard,
         "results": results,

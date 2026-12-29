@@ -44,6 +44,59 @@ class RoundContracts(unittest.TestCase):
             with self.subTest(kind=kind):
                 example = rr._ledger_retry_prompt("bad", "error", kind)
                 self.assertIsNone(rr._validate_ledger_block(example, kind))
+                self.assertIsNotNone(rr._validate_ledger_block(example * 2, kind))
+
+    def test_one_ledger_with_code_but_no_second_record(self):
+        raw = '{"objections":[]}'
+        block = '```json\n' + raw + '\n```'
+        answer = "```python\nprint('test')\n```\n" + block + "\n## JUDGE STATUS\nOK"
+        self.assertIsNone(rr._validate_ledger_block(answer, "objections"))
+        for other in (raw, '```json\n{broken}\n```', '{"objections":[1],"objections":[]}'):
+            self.assertIsNotNone(rr._validate_ledger_block(answer + "\n" + other, "objections"))
+
+    def test_ambiguous_review_never_clean(self):
+        schema = Path(__file__).resolve().parents[2] / "ai-review/references/findings.schema.json"
+        raw = json.dumps(dict(summary="Checked.", findings=[], verdict="CLEAN", questions=[]))
+        clean = '```json\n' + raw + '\n```'
+        missing = clean.replace("CLEAN", "INCOMPLETE")
+        for answer in (clean + "\n" + missing, missing + "\n" + clean, raw + "\n" + clean,
+                       clean + "\n" + raw, clean + "\n```json\n{broken}\n```",
+                       raw.replace('"CLEAN"', '"INCOMPLETE","verdict":"CLEAN"')):
+            with self.subTest(answer=answer):
+                result = self.invoke("review", answer, output_schema=str(schema))
+                self.assertFalse(result["ok"])
+                self.assertIsNone(result["structured"])
+                self.assertEqual(len(result["attempts"]), 2)
+        embedded = raw.replace("Checked.", "Checked ```json {}```.")
+        self.assertTrue(self.invoke("review", embedded, output_schema=str(schema))["ok"])
+
+    def test_native_structured_output_cannot_hide_duplicate_keys(self):
+        schema = Path(__file__).resolve().parents[2] / "ai-review/references/findings.schema.json"
+        self.prompt.write_text("review")
+        body = ('{"summary":"Checked","findings":[],"questions":[],'
+                '"verdict":"INCOMPLETE","verdict":"CLEAN"}')
+        for cli, event in (
+            ("claude", '{"type":"result","subtype":"success","structured_output":%s}'),
+            ("agy", '{"event":"result","result":{"status":"SUCCESS","structured_output":%s}}'),
+        ):
+            with self.subTest(cli=cli), patch.object(rr, "_run", return_value=(
+                    0, event % body, "", 1, False)), patch("sys.stderr", io.StringIO()):
+                result = rr.run_agent(dict(self.agent, cli=cli, output_schema=str(schema)), self.cfg)
+                self.assertFalse(result["ok"])
+                self.assertIn("duplicate JSON key", result["error"])
+                self.assertEqual(len(result["attempts"]), 2)
+
+    def test_single_corrected_answer_after_ambiguous_ledger(self):
+        self.prompt.write_text("review")
+        answer = '```json\n{"objections":[]}\n```\n'
+        events = [(0, json.dumps(dict(type="result", subtype="success", session_id="s",
+                                      result=body)), "", 1, False)
+                  for body in (answer * 2, answer)]
+        with patch.object(rr, "_run", side_effect=events) as invoke, patch("sys.stderr", io.StringIO()):
+            result = rr.run_agent(dict(self.agent, ledger="objections"), self.cfg)
+        self.assertTrue(result["ok"], result["error"])
+        self.assertTrue(result["ledger_retry"])
+        self.assertIn("--resume", invoke.call_args.args[0])
 
     def test_missing_id_and_empty_evidence_do_not_close(self):
         for items in ([], [{"id": "J1-O1", "claim": "x", "required_evidence": "test",
@@ -153,6 +206,58 @@ class RoundContracts(unittest.TestCase):
 
 
 class Guard(unittest.TestCase):
+    def test_resume_pins_scope_and_snapshot_before_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "reviews/run/.raw"
+            raw.mkdir(parents=True)
+            config = raw / "round.json"
+            cfg = dict(project_dir=tmp, raw_dir=str(raw), round=1,
+                       scope={"mode": "branch", "base": "base", "branch": "HEAD"},
+                       agents=[{"name": "judge"}])
+
+            def git(*args):
+                subprocess.run(["git", "-C", tmp, "-c", "user.name=T", "-c",
+                                "user.email=t@example.org", *args], capture_output=True, check=True)
+
+            def run(*args, calls=0):
+                config.write_text(json.dumps(cfg))
+                with patch("sys.argv", ["rr", "--config", str(config), *args]), \
+                        patch("sys.stderr", io.StringIO()), patch("sys.stdout", io.StringIO()) as out, \
+                        patch.object(rr, "run_agent", return_value={"ok": True}) as invoke:
+                    status = rr.main()
+                    result = json.loads(out.getvalue())
+                    self.assertEqual(status, 0 if result["ok"] else 1)
+                    self.assertEqual(invoke.call_count, calls)
+                    return result
+
+            git("init", "-q")
+            git("commit", "--allow-empty", "-qm", "one")
+            git("branch", "base")
+            git("commit", "--allow-empty", "-qm", "two")
+            new = root / "new"
+            new.write_text("before")
+            saved = run(calls=1)["git_guard"]["fingerprint"]
+            cfg["expected_fingerprint"] = saved
+            for file in ("state.json", "findings.json"):
+                (raw.parent / file).write_text("{}")
+            self.assertTrue(run("--fingerprint")["ok"])
+            self.assertTrue(run(calls=1)["ok"])
+            before = rr.git_guard_before(cfg)
+            (raw.parent / "state.json").write_text("changed during a call")
+            self.assertTrue(rr.git_guard_after(cfg, before)["mutated_tree"])
+            new.write_text("after")
+            self.assertFalse(run()["ok"])
+            self.assertFalse(run("--fingerprint")["ok"])
+            new.write_text("before")
+            cfg["scope"]["paths"] = ["src"]
+            self.assertFalse(run()["ok"])
+            del cfg["scope"]["paths"]
+            git("branch", "-f", "base", "HEAD")
+            self.assertFalse(run()["ok"])
+            git("branch", "-D", "base")
+            self.assertFalse(run()["ok"])
+
     def test_reject_raw_dir_symlink_outside_project(self):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp, "work")
@@ -179,8 +284,12 @@ class Guard(unittest.TestCase):
 
             for file in (tracked, new):
                 before = rr.git_guard_before(cfg)
+                saved = rr.git_guard_after(cfg, before)["fingerprint"]
                 file.write_text("other")
-                self.assertTrue(rr.git_guard_after(cfg, before)["mutated_tree"])
+                result = rr.git_guard_after(cfg, before)
+                self.assertTrue(result["mutated_tree"])
+                self.assertIsNone(result["fingerprint"])
+                self.assertNotEqual(saved, rr.git_guard_before(cfg)["fingerprint"])
             git("add", "a")
             tracked.write_text("dirty")
             before = rr.git_guard_before(cfg)

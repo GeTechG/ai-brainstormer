@@ -15,6 +15,17 @@ Separate observations from inference. If a missing user decision blocks the
 answer, append ## QUESTIONS FOR USER.
 ```
 
+## Round 0 · assumptions
+
+```text
+{TOPIC}
+
+Before recommending anything, identify assumptions whose failure could
+change this decision. For each, name a concrete observation that would
+support or undermine it, what you can verify now and what is missing.
+Separate facts from assumptions. Do not rank options or propose a solution.
+```
+
 ## Round 1 · independent study
 
 ```text
@@ -28,8 +39,25 @@ options. If uncertainty changes your choice, state the condition.
 ## Risks and tradeoffs {#risks}
 ## Alternatives considered {#alternatives}
 ## Confidence {#confidence}
-What evidence would change your recommendation?
+What evidence would change your recommendation? If conditions can change,
+give the observable trigger, checkpoint and resulting action. Ground any
+threshold in evidence or mark it as proposed.
 ```
+
+## Builder check
+
+Use with a fresh reader of the standalone draft, before any discussion or
+ledger. For a judge put this instruction before the objection ledger.
+
+```text
+Could you implement this plan from the draft and project alone? Report
+only choices you would have to guess where a wrong guess changes behavior,
+compatibility, rollout safety or how success is tested. For each give the
+section, the unanswered question and what would go wrong. Omit decisions
+an implementer can safely make locally. If none remain, say so briefly.
+```
+
+Carry material gaps into the judge's objections or the auditor's open points.
 
 ## Judge turn
 

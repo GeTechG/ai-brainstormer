@@ -84,6 +84,18 @@ labelled with the base round per `last_seen_round[reader][author]`. When a
 participant emits a delta, save `round-N.delta.md` and reconstruct the full
 text by replacing sections by id. Advance the reader's base only on success.
 
+## Optional round 0
+
+For a consequential decision with uncertain premises, use the
+[assumptions prompt](references/prompt-templates.md#round-0--assumptions)
+before adversarial or symmetric round 1 if the extra calls fit the budget.
+Skip for routine work, settled premises or research. Run independently in
+parallel (`round: 0`, `ledger: null`). Check the facts most likely to change
+the decision. Add the same neutral evidence and open questions to everyone's
+brief, omitting preferences, names and speculative claims presented as facts.
+Resume each participant's own session for the independent study. Count the
+extra calls without changing the normal round numbering or parity.
+
 ## Adversarial review
 
 `cheap` uses Claude as lead and Codex as judge. `balanced` uses two judges,
@@ -110,15 +122,28 @@ Assign stable judge labels `J1`, `J2` etc. Keep the mapping in state.
   user decision or record the disagreement. Never require a quota of objections.
 - **Fresh check.** In `high-confidence` or on suspect closure, run an independent
   study in a new session, then the judge turn on the full latest answer.
+  For implementation plans include the [builder check](references/prompt-templates.md#builder-check)
+  in that judge turn, before sharing any history. Supply the standalone draft
+  as the answer and an empty history. Also use this check when explicitly
+  requested, within budget. Skip for ordinary answers.
   Give it a new id prefix. Reopen substantive objections. Count extra turns
   against the agreed budget. At the cap (default 6 rounds) report remaining
   issues and checks that could not run, including an unreviewed last revision.
 
 ## Deliver
 
-Write `final-plan.md` with the conclusion, actionable steps where relevant,
-decisive evidence, alternatives, risks, unresolved points and what changed
-under scrutiny. For research use the report format in its procedure.
-Preserve material dissent. Update `brainstorm.md` and `state.json` with
-`status: "finalized"` and the actual stop reason. Summarize in chat and link
-the deliverable.
+Write a self-contained `final-plan.md` with the conclusion, actionable steps
+where relevant, decisive evidence, alternatives, risks, unresolved points
+and what changed under scrutiny.
+For implementation plans include observable acceptance checks and stable
+section ids for later review. Integrate builder clarifications, flag unresolved
+choices and send substantive changes back through review if budget allows.
+Distinguish proposals from user-approved commitments. For decisions that
+depend on changing conditions, name the observable signal, when to check
+it and which action follows. Cite the basis for thresholds or label them
+as proposed. Skip arbitrary numbers and unnecessary reconsideration steps.
+Preserve material dissent. For research run the mandatory
+[citation check](references/joint-research.md#check-citations-before-finalizing).
+Update `brainstorm.md` and `state.json` with the actual stop reason. Use
+`status: "incomplete"` if the citation check failed or could not run,
+otherwise `status: "finalized"`. Summarize in chat and link the deliverable.

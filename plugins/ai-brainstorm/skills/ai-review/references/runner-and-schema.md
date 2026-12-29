@@ -23,6 +23,8 @@ fresh agents per frozen diff. Start each with `session_id: null` and
 {
   "project_dir":"/abs/project",
   "raw_dir":"/abs/project/reviews/fix-redirect/.raw",
+  "scope":{"mode":"uncommitted","base":null,"branch":null,"paths":[],
+    "diff_cmd":"git diff HEAD","new_files_cmd":"git ls-files --others --exclude-standard"},
   "timeout_seconds":1800,
   "round":2,
   "agents":[
@@ -33,6 +35,32 @@ fresh agents per frozen diff. Start each with `session_id: null` and
   ]
 }
 ```
+
+## Resume safely
+
+Keep the whole `scope` object stable across judges, chunks and retries.
+Use Git refs or null for `base`, `branch` and `commit`. The runner resolves
+them on each check. The fingerprint covers project, scope, resolved commits,
+HEAD, index and dirty files, subject to the [Git limits](../../ai-brainstorm/references/runner.md).
+Only this run's `.raw/` and bookkeeping (`state.json` and `findings.json`
+under `reviews/<slug>/`) are excluded across calls. The latter two still
+participate in mutation detection during a call when visible to Git.
+
+1. Before freezing a diff or resuming, and again before cleanup, run
+   `python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --config <config> --fingerprint`.
+   This reads the snapshot without starting agents. On resume or cleanup
+   put the **saved** fingerprint in top-level `expected_fingerprint` first.
+2. Use the first snapshot's value as `expected_fingerprint` on every call
+   for that snapshot, including retries and later batches. A mismatch or
+   unavailable snapshot fails before launch. Reuse completed work only if
+   scope, assignment, model settings, prompt, schema and frozen inputs still
+   match. Save those inputs or their hashes in `.raw/`. A format repair's
+   `prompt_hash` describes the repair.
+3. On drift or missing prior fingerprint retain history and outstanding ids,
+   invalidate prior coverage and recheck the full current scope in fresh
+   sessions. Rebuild frozen inputs. After **intentional fixes**, also start
+   a new snapshot without the old pin, resuming standard/specialist sessions
+   with prior issues. Never combine clean results across snapshots.
 
 ## Read the verdict
 

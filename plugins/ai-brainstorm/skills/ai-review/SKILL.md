@@ -3,7 +3,8 @@ name: ai-review
 description: >-
   Cross-model code review of uncommitted changes, paths, commits, branches
   and PRs. Use for independent review, review and fix loops, whole-repository
-  audits, two fresh reviewers of a frozen diff, or configuring the opt-in
+  audits, checking implementation against an approved plan, two fresh
+  reviewers of a frozen diff, or configuring the opt-in
   stop-review gate. For design debates or joint research use ai-brainstorm.
 ---
 
@@ -33,7 +34,8 @@ overrides for inputs, sessions and closure.
 
 State the scope briefly. Check it yourself before starting. Save the commands
 and resolved refs in `state.json`. Distinguish command failure, an empty
-scope and lost access. Stop on confirmed empty scope without calling a judge.
+scope and lost access. On a confirmed empty diff skip the judge and report
+any requested plan coverage that could not be demonstrated.
 Exclude `reviews/` and `brainstorms/` orchestration records from review.
 
 | Scope | What the judge must inspect |
@@ -42,6 +44,10 @@ Exclude `reviews/` and `brainstorms/` orchestration records from review.
 | Paths | Restrict both commands to the specified paths with `--` and quoted path arguments. |
 | Branch or PR | Identify the actual base and head. Review `git diff <base>...<branch>` from their merge base. For a GitHub PR use `gh pr checkout <number>` on a safe checkout. Preserve local work. |
 | Single commit | Inspect `git show <sha>`. A historical diff is immutable. If fixing, include the separate fix diff against that revision on subsequent rounds, isolated from unrelated changes. |
+
+If the user requests comparison to a plan or the task has a known approved
+plan, [trace its requirements](references/plan-trace.md) alongside the review.
+Keep dual reviewers blind. Never infer approval from a saved brainstorm.
 
 ## Setup
 
@@ -57,7 +63,8 @@ Exclude `reviews/` and `brainstorms/` orchestration records from review.
 3. Create a new `reviews/<unique-slug>/.raw/`. Never reuse an unrelated
    directory. Initialize `findings.json` as `{"version":1,"findings":[]}`
    and write `state.json`. Resume interrupted reviews from the existing
-   scope, sessions, pending ids, round and threshold. Defaults follow.
+   scope, sessions, pending ids, round and threshold only after the
+   [snapshot check](references/runner-and-schema.md#resume-safely). Defaults follow.
 
 ```json
 {
@@ -79,11 +86,14 @@ Exclude `reviews/` and `brainstorms/` orchestration records from review.
    In live reviews pass the user's focus and constraints without your preferred
    conclusion. On resume include prior outstanding ids, responses and answers.
 2. Write `.raw/round-N-<name>.prompt.md` and `.raw/round-N.config.json`.
-   Each judge requires `read_only: true` and the absolute `output_schema`.
+   Copy `scope` into each config. Pin `expected_fingerprint` when continuing
+   on the same snapshot. Each judge requires `read_only: true` and the
+   absolute `output_schema`.
    Set `required_ids` to the judge's outstanding ids on resumed rounds.
    Run `python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --config /abs/.raw/round-N.config.json`.
 3. Check `git_guard` and success per result before accepting verdicts.
-   Stop on mutation. Report any unavailable check. Save each `session_id`
+   Stop on mutation or a missing snapshot. Save `git_guard.fingerprint`
+   with each result in state, along with each `session_id`
    (except dual), round and usage. Read `structured` only. A failed call,
    `INCOMPLETE`, or missing coverage cannot clear the review. Recover the
    specific missing input or stop with the gap recorded. A concrete clean
@@ -112,11 +122,13 @@ Exclude `reviews/` and `brainstorms/` orchestration records from review.
 
 Report scope and outcome, confirmed findings and fixes with test results,
 accepted rebuttals, open issues, coverage gaps, fallback and round count.
-Post progress between rounds. Save a report only when requested, outside the
-temporary directory.
+Post progress between rounds. Report-only means no project edits. Give the
+report in chat unless the user requests a file. Write any requested report
+outside the temporary directory after the final snapshot check.
 
-Clean requires a successful current `CLEAN` verdict from every required judge
-and no open material finding or unresolved coverage gap in the merged record.
+Recheck the fingerprint before declaring clean. Require a successful current
+`CLEAN` from every required judge on the same snapshot and no open material
+finding or unresolved coverage gap, including any required plan checks.
 Only then remove this run's `reviews/<slug>/` and the empty parent, unless
 asked to retain it. Preserve unrelated files. On interruption, error, missing
 checks or open material findings, keep the directory with the stop reason and

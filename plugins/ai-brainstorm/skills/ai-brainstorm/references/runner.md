@@ -46,6 +46,10 @@ or `objections`, `responses`, `deliberation` or `stance` for a fenced JSON
 record. Omission retains legacy prompt detection. `output_schema` overrides
 ledger detection for structured answers. `required_ids` lists outstanding ids
 that must be returned in objections, responses or ai-review findings.
+Use a single JSON record per answer. A duplicate key, competing answers or
+multiple JSON ledgers require format repair. Use labelled language fences
+for non-JSON code samples. For review snapshots see
+[resume safely](../../ai-review/references/runner-and-schema.md#resume-safely).
 
 ## Round result
 
