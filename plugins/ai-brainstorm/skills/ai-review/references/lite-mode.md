@@ -40,14 +40,18 @@ the full review's paperwork removed.
 
 ## Extra token savings to apply
 
-- **Use a cheap/fast judge model.** Set `model` in the config to a small model:
-  for a `claude` judge, `"model": "claude-haiku-4-5-20251001"`; for `codex`, pass
-  a faster model via `model`; for an `agy` judge, a fast model like
-  `gemini-3.8-flash-medium`. When `codex` or `agy` is selected, its
+- **Use a cheap/fast judge model (cross-model only).** Set `model` in the config
+  to a small model: for a `claude` judge, `"model": "claude-haiku-4-5-20251001"`;
+  for `codex`, pass a faster model via `model`; for an `agy` judge, a fast model
+  like `gemini-3.8-flash-medium`. When `codex` or `agy` is selected, its
   default model (`model: null`) is fine too — neither reports dollar cost, just
   tokens. Leave `effort` unset (the CLI default, e.g. codex `medium`, reviews
   best); only lower it if the user explicitly wants the cheapest possible pass
-  and accepts a weaker review.
+  and accepts a weaker review. **Exception — same-family fallback:** if no other
+  provider is available and you fall back to your own model family, do **not**
+  downgrade to a cheap/fast model — pick the **smartest / most capable model
+  (and high reasoning effort) available** in that CLI (see
+  `references/runner-and-schema.md`) to compensate for weaker diversity.
 - **Skip the paid claude probe only for a non-`claude` judge:**
   `run_round.py --check --no-probe-claude`. Keep the normal probe when `claude`
   is the judge, or skip preflight if a judge round already ran this session.
@@ -66,8 +70,11 @@ the full review's paperwork removed.
 1. **Confirm in one line** what is under review (uncommitted changes) and the
    judge. Use the other model family by default (`codex` from Claude Code,
    `claude` from Codex, `codex` or `claude` from opencode or Antigravity; never
-   pick `opencode` as a judge); if it is unavailable, offer another supported
-   judge CLI (`codex`, `claude`, or `agy`) and disclose any weaker diversity.
+   pick `opencode` as a judge); if it is unavailable, try another supported
+   cross-model CLI (`codex`, `claude`, or `agy`). If **no other provider is
+   available**, fall back to a fresh session of your own model family using the
+   **smartest available model** (not a cheap/fast tier) and disclose the weaker
+   diversity.
    If `git diff HEAD` is empty *and* there are no untracked files, say so and
    stop.
 2. **Read your own diff** (`git diff HEAD`, `git status`) — briefly; you still

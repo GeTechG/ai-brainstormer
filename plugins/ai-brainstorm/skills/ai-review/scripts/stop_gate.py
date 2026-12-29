@@ -20,8 +20,10 @@ USAGE
   python3 stop_gate.py                 # hook mode: reads the Stop hook JSON on stdin
   python3 stop_gate.py --enable [--cli auto|codex|claude|agy] [--model M] [--effort E]
 
-`--cli auto` (default) picks the other model family per host: Claude Code ->
-codex, Codex -> claude, opencode -> codex, Antigravity -> codex.
+`--cli auto` (default) picks the other model family per host (Claude Code ->
+codex, then agy; Codex -> claude, then agy; opencode -> codex, claude, agy;
+Antigravity -> codex, then claude). If no other provider is available, it falls
+back to a fresh same-family judge using the strongest model/effort defaults.
   python3 stop_gate.py --disable
   python3 stop_gate.py --status
   python3 stop_gate.py --mark-reviewed <fingerprint>   # opencode plugin, after delivery
@@ -47,6 +49,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,6 +63,33 @@ SETTINGS_NAME = "ai-review-stop-gate.json"
 STATE_KEYS = ("last_fingerprint", "in_flight", "stop_blocks")  # per worktree
 MAX_STOP_BLOCK_VERDICTS = 3
 JUDGE_TIMEOUT = 840  # stays under the hook's 900s timeout in hooks.json
+
+# Priority order of supported judge CLIs per host: cross-model providers first,
+# then same-family fallback as last resort (opencode is never a judge).
+AUTO_CLI_ORDER = {
+    "claude": ("codex", "agy", "claude"),
+    "codex": ("claude", "agy", "codex"),
+    "agy": ("codex", "claude", "agy"),
+    "opencode": ("codex", "claude", "agy"),
+}
+
+# Strongest-model defaults applied when --cli auto falls back to the host's own
+# model family (never overrides explicit --model / --effort settings).
+SAME_FAMILY_OVERRIDES = {
+    "claude": {"model": "opus", "effort": "high"},
+    "codex": {"model": None, "effort": "high"},
+    "agy": {"model": None, "effort": "high"},
+}
+
+_UNAVAILABLE_MARKERS = (
+    "not found", "no such file", "not installed",
+    "auth", "login", "logged in", "unauthor", "401", "403",
+    "credential", "api key", "api-key", "forbidden", "permission denied",
+    "quota", "credit", "billing", "balance", "rate limit", "usage limit", "429",
+    "502", "503", "504", "529", "unavailable", "overloaded", "capacity",
+    "econnrefused", "enetunreach", "connection refused", "could not resolve",
+    "offline",
+)
 
 PROMPT = """You are a code-review JUDGE running as a stop-time gate: another model
 is about to end its turn, and you decide whether the current uncommitted change
@@ -176,7 +206,51 @@ def judge_cli(cfg, inp):
         cli = "agy"
     if cli != "auto":
         return cli
-    return "claude" if detect_host(inp) == "codex" else "codex"
+    order = AUTO_CLI_ORDER.get(detect_host(inp), ("codex", "claude", "agy"))
+    return order[0]
+
+
+def judge_candidates(cfg, inp, which=None):
+    """Return ordered [(cli, is_same_family), ...] candidates for a gate run.
+
+    Explicit --cli returns only that CLI. With --cli auto, returns installed
+    supported CLIs in cross-model-first order (ending with same-family when
+    supported), falling back to the primary default if none are on PATH.
+    """
+    host = detect_host(inp)
+    cli = cfg.get("cli") or "auto"
+    if cli == "antigravity":
+        cli = "agy"
+    if cli != "auto":
+        return [(cli, cli == host)]
+    finder = shutil.which if which is None else which
+    order = AUTO_CLI_ORDER.get(host, ("codex", "claude", "agy"))
+    installed = [c for c in order if finder(c)]
+    chosen = installed if installed else [order[0]]
+    return [(c, c == host) for c in chosen]
+
+
+def _judge_run_cfg(cfg, cli, same_family):
+    """Build per-candidate config; same-family auto fallback picks strongest
+    model/effort defaults without overriding explicit user settings."""
+    run_cfg = dict(cfg, cli=cli)
+    if same_family and (cfg.get("cli") or "auto") == "auto":
+        defaults = SAME_FAMILY_OVERRIDES.get(cli, {})
+        if not run_cfg.get("model") and defaults.get("model"):
+            run_cfg["model"] = defaults["model"]
+        if not run_cfg.get("effort") and defaults.get("effort"):
+            run_cfg["effort"] = defaults["effort"]
+    return run_cfg
+
+
+def _is_provider_unavailable(res):
+    """True when a failed judge run indicates the provider/CLI is unavailable
+    (missing binary, auth/quota/billing, or service/network outage), so auto
+    mode should try the next fallback CLI. Never triggers after a timeout."""
+    if res.get("ok") or res.get("timed_out"):
+        return False
+    err = (res.get("error") or "").lower()
+    return any(m in err for m in _UNAVAILABLE_MARKERS)
 
 
 def run_judge(root, cfg, last_message):
@@ -187,14 +261,17 @@ def run_judge(root, cfg, last_message):
              if last_message else "")
     prompt = PROMPT.replace("{LAST_MESSAGE}", block)
     cli = "agy" if agent["cli"] == "antigravity" else agent["cli"]
-    if cli == "claude":
-        return rr.run_claude(agent, root, prompt, JUDGE_TIMEOUT)
-    if cli == "agy":
-        return rr.run_agy(agent, root, prompt, JUDGE_TIMEOUT)
-    if cli == "codex":
-        with tempfile.TemporaryDirectory() as tmp:
-            return rr.run_codex(agent, root, prompt, JUDGE_TIMEOUT,
-                                os.path.join(tmp, "last.txt"))
+    try:
+        if cli == "claude":
+            return rr.run_claude(agent, root, prompt, JUDGE_TIMEOUT)
+        if cli == "agy":
+            return rr.run_agy(agent, root, prompt, JUDGE_TIMEOUT)
+        if cli == "codex":
+            with tempfile.TemporaryDirectory() as tmp:
+                return rr.run_codex(agent, root, prompt, JUDGE_TIMEOUT,
+                                    os.path.join(tmp, "last.txt"))
+    except FileNotFoundError:
+        return {"ok": False, "error": "%s CLI not found" % cli}
     return {"ok": False,
             "error": "unsupported judge cli: %s (expected codex, claude, or agy)" % cli}
 
@@ -257,17 +334,32 @@ def hook(inp):
         return  # a judge is reviewing this tree right now (e.g. nested claude -p)
     cfg["in_flight"] = {"fp": fp, "since": time.time()}
     _save(path, cfg)
-    cli = judge_cli(cfg, inp)
+    is_auto = (cfg.get("cli") or "auto") == "auto"
+    candidates = judge_candidates(cfg, inp)
+    last_msg = str(inp.get("last_assistant_message") or "").strip()
+    cli, same_family = candidates[0]
+    res = {"ok": False, "error": "no judge candidate"}
+    mutated = False
     try:
-        res = run_judge(root, dict(cfg, cli=cli),
-                        str(inp.get("last_assistant_message") or "").strip())
+        for idx, (cand_cli, cand_same_family) in enumerate(candidates):
+            cli, same_family = cand_cli, cand_same_family
+            res = run_judge(root, _judge_run_cfg(cfg, cli, same_family), last_msg)
+            if fingerprint(root) != fp:
+                mutated = True
+                break
+            if res.get("ok"):
+                break
+            if idx + 1 < len(candidates) and _is_provider_unavailable(res):
+                continue
+            break
     finally:
         cfg = _load_cfg(path, common) or cfg  # --disable/--enable may have run meanwhile
         cfg.pop("in_flight", None)
         if cfg.get("enabled"):
             _save(path, cfg)
-    name = "ai-review stop gate (%s)" % cli
-    if fingerprint(root) != fp:
+    label = "%s, same-family fallback" % cli if (same_family and is_auto) else cli
+    name = "ai-review stop gate (%s)" % label
+    if mutated:
         _emit_allow(is_agy, "%s: the judge MODIFIED the working tree despite "
                     "read-only mode - inspect `git status`." % name)
         return

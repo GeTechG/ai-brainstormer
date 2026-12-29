@@ -41,8 +41,12 @@ who writes, and `git_guard.mutated_tree` is inspected every invocation.
 Prefer two **different models** from the supported judge CLIs (`codex`,
 `claude`, `agy` — never `opencode`) — default `codex` + `claude` (two families,
 two blind spots; `agy` may substitute either side, e.g. `codex` +
-`gemini-4-neon-high` via `agy`). If only one supported CLI is available, run
-two fresh sessions of it and tell the user the diversity is weaker. Findings ids
+`gemini-4-neon-high` via `agy`). If only one supported CLI is available
+(including when no other provider is available and you fall back to your own
+model family), run two fresh sessions of it using the **smartest / most capable
+model (and high reasoning effort) available** in that CLI (see
+`references/runner-and-schema.md`), and tell the user that model diversity is
+weaker. Findings ids
 are prefixed per reviewer so they never collide:
 
 | name         | id prefix | cli (default) |

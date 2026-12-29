@@ -41,8 +41,14 @@ serves all four hosts:
   ```bash
   python3 <skill-dir>/scripts/stop_gate.py --enable [--cli auto|codex|claude|agy] [--model M] [--effort E]
   ```
-  Default `auto` picks the other model family per host: Claude Code → `codex`,
-  Codex → `claude`, opencode → `codex`, Antigravity → `codex`.
+  Default `auto` picks the other model family per host: Claude Code → `codex`
+  (then `agy`), Codex → `claude` (then `agy`), opencode → `codex` (then
+  `claude`, `agy`), Antigravity → `codex` (then `claude`). If no other provider
+  is available (missing, unauthenticated, or failing with an availability/quota
+  error), `auto` falls back to a fresh same-family judge with the strongest
+  model/effort defaults (`claude`: `opus` + `high`; `codex`/`agy`: `high`
+  reasoning effort, respecting any explicit `--model`/`--effort`), labeling
+  verdicts with `same-family fallback`.
 - **Disable:** `python3 <skill-dir>/scripts/stop_gate.py --disable`
 - **Status:** `python3 <skill-dir>/scripts/stop_gate.py --status`
 - The setting lives in the repo's common git dir

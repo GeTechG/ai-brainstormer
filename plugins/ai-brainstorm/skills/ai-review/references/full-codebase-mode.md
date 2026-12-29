@@ -106,7 +106,11 @@ the merged ledger: no `open` blocker/important from **any** specialist.
    from the supported CLIs (`codex`, `claude`, `agy` — never `opencode`) in the
    other model family (`codex` when hosted by Claude Code, `claude` when hosted
    by Codex, `codex` or `claude` when hosted by opencode or Antigravity);
-   preflight (`run_round.py --check`). Invent a
+   preflight (`run_round.py --check`). If no other-family provider is
+   available, fall back to fresh sessions of your **own model family** using the
+   **smartest / most capable model (and high reasoning effort) available** in
+   that CLI (see `references/runner-and-schema.md`), and disclose the weaker
+   model diversity (and higher cost) to the user. Invent a
    `slug`, create `reviews/<slug>/`, write `scope.md` (whole-codebase scope), the
    `specialists` `state.json`, an empty `findings.json`, and seed `review.md`.
    **Warn on cost:** N specialists × rounds × areas CLI runs — tell the user the

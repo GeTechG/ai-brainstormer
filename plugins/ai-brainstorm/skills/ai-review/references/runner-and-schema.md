@@ -22,6 +22,24 @@ installed (the shared runner still probes it for `ai-brainstorm`).
 - **Do not set `effort` unless the user explicitly asked** — when unset the
   judge runs at the CLI's own default (e.g. `codex` at `medium`), usually the
   best-balanced choice; lowering it can weaken the review.
+- **Exception — same-family fallback (when no other provider is available):**
+  if every other supported cross-model CLI (`codex`, `claude`, `agy`) is
+  missing, unauthenticated, or unavailable, you may run the review in a fresh,
+  clean session of your **own model family**, and you MUST select the **smartest
+  / most capable model (and high reasoning effort) available** in that CLI —
+  never a small/fast/cheap tier — unless the user explicitly specifies
+  otherwise:
+  - **`claude`**: `"model": "opus"`, `"effort": "high"` (or `"max"` if supported
+    by the CLI/account).
+  - **`codex`**: the strongest flagship reasoning/coding model available (or
+    `"model": null` when the CLI default is already the flagship model) with
+    `"effort": "high"`.
+  - **`agy`**: inspect `agy models` and pick the strongest flagship reasoning
+    model available (e.g. top-tier `neon`/`pro` reasoning tier such as
+    `gemini-4-neon-xhigh` or `gemini-4-neon-high`, not `flash`/`lite`), with
+    `"effort": "high"` (or `"xhigh"`/`"max"` if supported).
+  Always tell the user that same-family fallback is active and that cross-model
+  diversity is weaker.
 
 ## Calling `run_round.py`
 
@@ -118,9 +136,12 @@ scrutiny).
 - **No changes to review.** If the scope's diff is empty (`git diff HEAD` +
   untracked for uncommitted; `git diff <base>...HEAD` for a branch), say so and
   stop. For a branch, an empty diff usually means a wrong base.
-- **Judge CLI unavailable.** Offer a fresh judge from the other supported CLIs
-  (`claude`, `codex`, `agy` — never `opencode`; same family if needed, weaker
-  check) and note the tradeoff.
+- **Judge CLI unavailable.** First try another supported cross-model CLI
+  (`claude`, `codex`, `agy` — never `opencode`). If no other provider is
+  available, fall back to a fresh, clean session of your own model family using
+  the **smartest / most capable model (and high reasoning effort) available** in
+  that CLI (see "Same-family fallback" above), and disclose the weaker model
+  diversity to the user.
 - **The judge mutates the tree.** If `git_guard.mutated_tree` is true, stop and
   report — the read-only guarantee was violated.
 - **The judge rubber-stamps.** A round-1 "looks fine, CLEAN" with no findings on

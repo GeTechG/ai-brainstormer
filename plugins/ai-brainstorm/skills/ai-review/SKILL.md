@@ -70,9 +70,13 @@ memory of your reasoning) so it reviews the *code*, not your rationalizations.
   reports it installed). Detect which host is running this skill: if you are
   Claude, the default judge is **`codex`**; if you are Codex, the default judge
   is **`claude`**; if you are opencode or Antigravity, the default judge is
-  **`codex`** (or `claude`). If the preferred judge is unavailable, offer
-  another supported judge CLI (`codex`, `claude`, or `agy`; same-family
-  fallback only when necessary, disclosing that its model diversity is weaker).
+  **`codex`** (or `claude`). If the preferred judge is unavailable, try another
+  supported cross-model CLI first (`codex`, `claude`, or `agy`). If **no other
+  provider is available** (missing, unauthenticated, or failing), fall back to a
+  fresh, clean session of **your own model family** using the **smartest / most
+  capable model (and high reasoning effort) available** in that CLI (see
+  `references/runner-and-schema.md`), and disclose to the user that same-family
+  fallback is being used (weaker model diversity).
   The judge is **read-only** (`codex` by its OS sandbox, forced to `read-only`
   by the agent's `read_only: true` whatever `~/.codex/config.toml` says;
   `claude` with editing tools disabled; `agy` via session-only `--settings`
@@ -231,12 +235,17 @@ Tell the user what is happening between phases — a judge round takes minutes.
    shows it installed). Pick the other model family by default: `codex` when
    hosted by Claude Code, `claude` when hosted by Codex, `codex` (or `claude`)
    when hosted by opencode or Antigravity. If the preferred judge is
-   unavailable, offer another supported CLI (`codex`, `claude`, or `agy`;
-   same-family fallback only when necessary, disclosing the weaker model
-   diversity).
-   Leave `judge.model: null` and `judge.effort: null` unless the user
-   explicitly asks to override them — see `references/runner-and-schema.md` for
-   per-CLI model names, effort levels, and read-only enforcement.
+   unavailable, try another supported cross-model CLI first (`codex`, `claude`,
+   or `agy`). If **no other provider is available**, fall back to a fresh, clean
+   session of **your own model family** using the **smartest / most capable
+   model (and high reasoning effort) available** in that CLI, and disclose the
+   weaker model diversity to the user.
+   For cross-model judges, leave `judge.model: null` and `judge.effort: null`
+   unless the user explicitly asks to override them. In **same-family
+   fallback**, explicitly select the smartest available model and high reasoning
+   effort (unless the user overrides them) — see `references/runner-and-schema.md`
+   for per-CLI model names, strongest-model picks, effort levels, and read-only
+   enforcement.
 3. **Confirm dimensions and threshold** only if the user wants to deviate from the
    defaults above. If the user named a **focus** ("focus on the retry logic",
    "check auth"), record it in `state.json` (`focus`) — it fills `{USER_FOCUS}`
@@ -247,9 +256,13 @@ Tell the user what is happening between phases — a judge round takes minutes.
    python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --check
    ```
    (Shared with `ai-brainstorm`; pass `--no-probe-claude` when the judge is not
-   `claude` to skip the tiny paid Claude probe.) If the judge CLI is missing or
-   unauthenticated, stop and tell the user how to fix it (see
-   `references/runner-and-schema.md`).
+   `claude` to skip the tiny paid Claude probe.) If the preferred cross-model
+   CLI is missing or unauthenticated, try another available cross-model
+   supported CLI (`codex`, `claude`, `agy`); if **no other provider is
+   available**, fall back to a fresh same-family session with the smartest
+   available model (disclosing the fallback and mentioning how to fix the
+   missing cross-model CLI; see `references/runner-and-schema.md`). Stop only if
+   no supported judge CLI is usable at all.
 5. **Create the review.** Invent a short kebab-case `slug`. Create
    `reviews/<slug>/` with `rounds/` and `.raw/` subdirs. Write `scope.md` (the
    exact change description handed to the judge), `state.json`, an empty

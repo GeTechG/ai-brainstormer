@@ -204,6 +204,128 @@ class JudgeCli(unittest.TestCase):
         run_opencode.assert_not_called()
         run_codex.assert_not_called()
 
+    def test_judge_candidates_cross_model_first_then_same_family(self):
+        all_installed = lambda c: f"/usr/bin/{c}"
+        auto = {"cli": "auto"}
+        self.assertEqual(
+            sg.judge_candidates(auto, {}, which=all_installed),
+            [("codex", False), ("agy", False), ("claude", True)],
+        )
+        self.assertEqual(
+            sg.judge_candidates(auto, {"turn_id": "t"}, which=all_installed),
+            [("claude", False), ("agy", False), ("codex", True)],
+        )
+        self.assertEqual(
+            sg.judge_candidates(auto, {"conversationId": "c1", "hookEventName": "Stop"}, which=all_installed),
+            [("codex", False), ("claude", False), ("agy", True)],
+        )
+        self.assertEqual(
+            sg.judge_candidates(auto, {"host": "opencode"}, which=all_installed),
+            [("codex", False), ("claude", False), ("agy", False)],
+        )
+        # Only same-family CLI installed
+        only_claude = lambda c: "/usr/bin/claude" if c == "claude" else None
+        self.assertEqual(
+            sg.judge_candidates(auto, {}, which=only_claude),
+            [("claude", True)],
+        )
+        # None installed: keeps primary default so failure reports clearly
+        self.assertEqual(
+            sg.judge_candidates(auto, {}, which=lambda c: None),
+            [("codex", False)],
+        )
+        # Explicit --cli does not build a fallback chain
+        self.assertEqual(
+            sg.judge_candidates({"cli": "codex"}, {}, which=all_installed),
+            [("codex", False)],
+        )
+
+    def test_same_family_auto_fallback_picks_strongest_defaults(self):
+        auto = {"cli": "auto", "model": None, "effort": None}
+        claude_fb = sg._judge_run_cfg(auto, "claude", same_family=True)
+        self.assertEqual(claude_fb["model"], "opus")
+        self.assertEqual(claude_fb["effort"], "high")
+        codex_fb = sg._judge_run_cfg(auto, "codex", same_family=True)
+        self.assertIsNone(codex_fb["model"])
+        self.assertEqual(codex_fb["effort"], "high")
+        agy_fb = sg._judge_run_cfg(auto, "agy", same_family=True)
+        self.assertIsNone(agy_fb["model"])
+        self.assertEqual(agy_fb["effort"], "high")
+        # Explicit user model/effort are respected
+        custom = {"cli": "auto", "model": "custom-model", "effort": "max"}
+        custom_fb = sg._judge_run_cfg(custom, "claude", same_family=True)
+        self.assertEqual(custom_fb["model"], "custom-model")
+        self.assertEqual(custom_fb["effort"], "max")
+        # Cross-model run and explicit --cli keep defaults untouched
+        cross = sg._judge_run_cfg(auto, "claude", same_family=False)
+        self.assertIsNone(cross["model"])
+        self.assertIsNone(cross["effort"])
+        explicit = sg._judge_run_cfg({"cli": "claude", "model": None, "effort": None},
+                                     "claude", same_family=True)
+        self.assertIsNone(explicit["model"])
+        self.assertIsNone(explicit["effort"])
+
+    def test_hook_falls_back_to_same_family_with_strongest_model(self):
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(["git", "-C", root, "init", "-q"], check=True, capture_output=True)
+            with open(os.path.join(root, "a.txt"), "w") as fh:
+                fh.write("1\n")
+            _, path, _ = sg._repo(root)
+            sg._save(path, {"enabled": True, "cli": "auto", "model": None, "effort": None})
+            seen = []
+
+            def fake_judge(r, cfg, msg):
+                seen.append((cfg["cli"], cfg.get("model"), cfg.get("effort")))
+                if cfg["cli"] == "codex":
+                    return {"ok": False, "error": "codex login required (401 unauthorized)"}
+                if cfg["cli"] == "agy":
+                    return {"ok": False, "error": "503 service unavailable"}
+                return {"ok": True, "verdict": "BLOCK: real bug\na.txt:1 - fix it"}
+
+            buf = io.StringIO()
+            with patch.object(sg.shutil, "which", side_effect=lambda c: f"/usr/bin/{c}"), \
+                    patch.object(sg, "run_judge", side_effect=fake_judge), \
+                    redirect_stdout(buf):
+                sg.hook({"cwd": root})  # host = claude
+
+            self.assertEqual(seen, [
+                ("codex", None, None),
+                ("agy", None, None),
+                ("claude", "opus", "high"),
+            ])
+            out = json.loads(buf.getvalue().strip())
+            self.assertEqual(out["decision"], "block")
+            self.assertIn("claude, same-family fallback", out["reason"])
+
+    def test_hook_does_not_fallback_on_timeout(self):
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(["git", "-C", root, "init", "-q"], check=True, capture_output=True)
+            with open(os.path.join(root, "a.txt"), "w") as fh:
+                fh.write("1\n")
+            _, path, _ = sg._repo(root)
+            sg._save(path, {"enabled": True, "cli": "auto"})
+            seen = []
+
+            def fake_judge(r, cfg, msg):
+                seen.append(cfg["cli"])
+                return {"ok": False, "timed_out": True, "error": "timed out after 840s"}
+
+            buf = io.StringIO()
+            with patch.object(sg.shutil, "which", side_effect=lambda c: f"/usr/bin/{c}"), \
+                    patch.object(sg, "run_judge", side_effect=fake_judge), \
+                    redirect_stdout(buf):
+                sg.hook({"cwd": root})
+
+            self.assertEqual(seen, ["codex"])
+            out = json.loads(buf.getvalue().strip())
+            self.assertIn("timed out", out["systemMessage"])
+
+    def test_run_judge_file_not_found_returns_unavailable_error(self):
+        with patch.object(sg.rr, "run_claude", side_effect=FileNotFoundError("claude")):
+            res = sg.run_judge("/tmp", {"cli": "claude"}, "done")
+        self.assertFalse(res["ok"])
+        self.assertTrue(sg._is_provider_unavailable(res))
+
 
 class AntigravityHook(unittest.TestCase):
     def test_block_emits_continue_and_allow_emits_empty_object(self):
