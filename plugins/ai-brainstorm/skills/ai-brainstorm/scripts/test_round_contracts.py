@@ -254,6 +254,24 @@ class RoundContracts(unittest.TestCase):
 
 
 class Guard(unittest.TestCase):
+    def test_only_one_judge_per_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "-C", tmp, "init", "-q"], check=True)
+            config = Path(tmp, "round.json")
+            cfg = dict(project_dir=tmp, raw_dir=str(Path(tmp, ".raw")),
+                       agents=[{"name": "a"}, {"name": "b"}])
+            for scope, calls in [({"mode": "uncommitted"}, 0), ({"mode": "branch"}, 0),
+                                 ({"mode": "full-codebase"}, 2), (None, 2)]:
+                with self.subTest(scope=scope), \
+                        patch("sys.argv", ["rr", "--config", str(config)]), \
+                        patch("sys.stderr", io.StringIO()), patch("sys.stdout", io.StringIO()) as out, \
+                        patch.object(rr, "run_agent", return_value={"ok": True}) as invoke:
+                    config.write_text(json.dumps(dict(cfg, scope=scope) if scope else cfg))
+                    self.assertEqual(rr.main(), 0 if calls else 1)
+                    self.assertEqual(invoke.call_count, calls)
+                    if not calls:
+                        self.assertIn("one judge", json.loads(out.getvalue())["error"])
+
     def test_resume_pins_scope_and_snapshot_before_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

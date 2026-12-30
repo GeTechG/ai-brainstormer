@@ -1656,6 +1656,12 @@ def main():
         print(json.dumps({"ok": False, "error": "no agents in config"}))
         return 1
 
+    # Brainstorms omit scope. Only whole-codebase reviews split work among specialists.
+    if "scope" in cfg and cfg["scope"].get("mode") != "full-codebase" and len(agents) > 1:
+        print(json.dumps({"ok": False, "error": "diff review requires one judge per config",
+                          "results": []}))
+        return 1
+
     names = [a.get("name") for a in agents]
     if (not all(isinstance(n, str) and n and os.path.basename(n) == n for n in names)
             or len(set(names)) != len(names) or not isinstance(cfg.get("round", 0), int)):

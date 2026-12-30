@@ -15,8 +15,9 @@ A separate CLI alone does not establish model diversity.
 
 ## Config
 
-Use absolute paths. One standard judge, one agent per specialist, or two
-fresh agents per frozen diff. Start each with `session_id: null` and
+Use absolute paths. Include `scope` in every review config. The runner
+accepts one judge per diff or chunk. Only `scope.mode: "full-codebase"`
+allows multiple specialists. Start each with `session_id: null` and
 `required_ids: []`. This example resumes a standard judge.
 
 ```json

@@ -4,8 +4,8 @@ Use the shared [review loop](../SKILL.md) with these changes.
 
 ## Split the search
 
-Inventory the live source, including new files. Assign independent specialties
-that fit the actual repo. Combine related areas on a small project. Split a
+Inventory the live source, including new files. Assign each specialty and
+area combination to one judge. Combine related areas on a small project. Split a
 large assignment by module only when needed for meaningful coverage. Tell
 the user the expected calls (assigned specialists × areas × rounds for a
 full matrix). Respect the user's limits.

@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ai-brainstorm",
   "displayName": "AI Brainstorm",
-  "version": "1.16.0",
+  "version": "1.16.1",
   "description": "Cross-model brainstorming, joint research with source checks, and independent code review for Claude Code, Codex, opencode, and Antigravity.",
   "author": {
     "name": "sergey",

@@ -43,10 +43,10 @@ unexamined parts of your assignment.
 {USER_FOCUS}
 ```
 
-## Input · dual diff-only
+## Input · frozen diff
 
-Use the exact frozen diff in both prompts. Apart from `{ID_PREFIX}`, the
-prompts must be identical. No focus, history, user narrative or rebuttals.
+Use the exact frozen diff or chunk and `F` as the id prefix.
+Omit focus, history, user narrative and rebuttals.
 
 ```text
 Review only the supplied diff. You may read surrounding code to verify

@@ -3,8 +3,8 @@ name: ai-review
 description: >-
   Cross-model code review of uncommitted changes, paths, commits, branches
   and PRs. Use for independent review, review and fix loops, whole-repository
-  audits, checking implementation against an approved plan, two fresh
-  reviewers of a frozen diff, or configuring the opt-in
+  audits, checking implementation against an approved plan, reviewing
+  a frozen diff, or configuring the opt-in
   stop-review gate. For design debates or joint research use ai-brainstorm.
 ---
 
@@ -23,10 +23,12 @@ Only the respondent can edit the project.
 - **Whole-project audit** → [specialists](references/full-codebase-mode.md).
   All source is in scope. Each specialist owns a slice.
 - **Critical contracts, migrations, security-sensitive or vendored patches,
-  two independent reviewers, clean-context or diff-only requests** →
-  [dual diff](references/dual-diff-mode.md). Freeze one diff for both.
+  clean-context or diff-only requests** → [frozen diff](references/frozen-diff-mode.md).
+  Use one fresh judge per chunk per round.
 - **Standard diff** → one judge in a fresh session, resumed on later rounds.
 
+Never send the same diff or chunk to multiple judges, even in separate
+configs. Switch providers only if the selected judge is unavailable.
 Use the shared rules below for every review. Apply the selected mode's
 overrides for inputs, sessions and closure.
 
@@ -47,7 +49,7 @@ Exclude `reviews/` and `brainstorms/` orchestration records from review.
 
 If the user requests comparison to a plan or the task has a known approved
 plan, [trace its requirements](references/plan-trace.md) alongside the review.
-Keep dual reviewers blind. Never infer approval from a saved brainstorm.
+Keep the frozen-diff judge blind. Never infer approval from a saved brainstorm.
 
 ## Setup
 
@@ -59,7 +61,7 @@ Keep dual reviewers blind. Never infer approval from a saved brainstorm.
    Respect explicit choices. See [runner and schema](references/runner-and-schema.md).
 2. Preflight the selected CLI(s) with
    `python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --check --cli <cli>`.
-   Inform the user of additional parallel costs before a dual or full review.
+   Inform the user of additional parallel costs before a whole-project audit.
 3. Create a new `reviews/<unique-slug>/.raw/`. Never reuse an unrelated
    directory. Initialize `findings.json` as `{"version":1,"findings":[]}`
    and write `state.json`. Resume interrupted reviews from the existing
@@ -94,7 +96,7 @@ Keep dual reviewers blind. Never infer approval from a saved brainstorm.
 3. Check `git_guard` and success per result before accepting verdicts.
    Stop on mutation or a missing snapshot. Save `git_guard.fingerprint`
    with each result in state, along with each `session_id`
-   (except dual), round, usage, `model` and `model_source`. Keep these model
+   (except frozen diff), round, usage, `model` and `model_source`. Keep these model
    fields with the round result and retain the original launch settings for
    resume. Read the judge's verdict from `structured`. A failed call,
    `INCOMPLETE`, or missing coverage cannot clear the review. Recover the
@@ -105,7 +107,7 @@ Keep dual reviewers blind. Never infer approval from a saved brainstorm.
    Nits and `pre_existing: true` are advisory. Check severity changes and
    reclassification against the code. Acknowledgement, silence or your own
    reply cannot close a material finding. Require judge-confirmed `resolved`
-   or `rebutted` with specific evidence. Dual mode has separate closure rules.
+   or `rebutted` with specific evidence. Frozen diffs have separate closure rules.
 5. For each open material issue, trace the cited path, trigger, consequence
    and existing safeguards. Confirmed → fix minimally and run relevant
    tests. Incorrect → rebut with a concrete counterexample or evidence.

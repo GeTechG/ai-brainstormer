@@ -28,8 +28,8 @@ as a finding with its id and the nearest affected integration point.
 ```
 
 3. Independently check the mapping against the actual reviewed revision.
-   For dual diff-only do this yourself **after** both blind reviews. Keep
-   requirements and your trace out of both prompts. If limited to the
+   For frozen diffs do this yourself **after** the blind review. Keep
+   requirements and your trace out of the judge's prompt. If limited to the
    diff, mark missing context unverified. A silent judge proves nothing
    about a requirement it never saw.
 4. Keep a compact trace in `state.json` and report it to the user. Include
