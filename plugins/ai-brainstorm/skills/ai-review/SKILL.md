@@ -94,7 +94,9 @@ Keep dual reviewers blind. Never infer approval from a saved brainstorm.
 3. Check `git_guard` and success per result before accepting verdicts.
    Stop on mutation or a missing snapshot. Save `git_guard.fingerprint`
    with each result in state, along with each `session_id`
-   (except dual), round and usage. Read `structured` only. A failed call,
+   (except dual), round, usage, `model` and `model_source`. Keep these model
+   fields with the round result and retain the original launch settings for
+   resume. Read the judge's verdict from `structured`. A failed call,
    `INCOMPLETE`, or missing coverage cannot clear the review. Recover the
    specific missing input or stop with the gap recorded. A concrete clean
    review needs no extra round just to produce criticism.
@@ -122,6 +124,11 @@ Keep dual reviewers blind. Never infer approval from a saved brainstorm.
 
 Report scope and outcome, confirmed findings and fixes with test results,
 accepted rebuttals, open issues, coverage gaps, fallback and round count.
+Name the CLI and model for each judge that returned a verdict. Include them
+wherever you record that `ai-review` ran, including any project notes,
+commit messages or PR descriptions you are already writing. If the judge or
+model changed, identify which rounds each covered. Use the runner's
+[model attribution rules](../ai-brainstorm/references/runner.md#round-result).
 Post progress between rounds. Report-only means no project edits. Give the
 report in chat unless the user requests a file. Write any requested report
 outside the temporary directory after the final snapshot check.

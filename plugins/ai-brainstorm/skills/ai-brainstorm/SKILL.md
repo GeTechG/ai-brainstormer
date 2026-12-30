@@ -69,8 +69,10 @@ that changes the work. Inform the user between rounds about substantive progress
    Investigate failed results before using any verdict. An unavailable guard
    or missing participant is a limitation to disclose.
 3. Save each complete verdict verbatim in `sessions/<agent>/round-N.md`.
-   Log duration, cost or tokens, prompt hash/size, attempts and status.
-   Persist round, returned session ids and ledger changes before continuing.
+   In `log.md`, record each participant's CLI, `model`, `model_source`,
+   duration, cost or tokens, prompt hash/size, attempts and status. Save model
+   attribution with the round, session ids and ledger changes in `state.json`.
+   Retain the original launch settings for resume.
 4. Answer questions from available evidence first. Relay only blocking
    `## QUESTIONS FOR USER` in the user's language, deduplicate and record in
    `questions.md`. Pass translated answers to affected participants.
@@ -135,6 +137,11 @@ Assign stable judge labels `J1`, `J2` etc. Keep the mapping in state.
 Write a self-contained `final-plan.md` with the conclusion, actionable steps
 where relevant, decisive evidence, alternatives, risks, unresolved points
 and what changed under scrutiny.
+In `brainstorm.md`, `final-plan.md` and the chat summary, list the CLI and model
+of each participant who contributed. Include the same attribution in any other
+record you write that mentions this `ai-brainstorm` run. If participants or
+models changed, identify the rounds they covered. Follow the runner's
+[model attribution rules](references/runner.md#round-result).
 For implementation plans include observable acceptance checks and stable
 section ids for later review. Integrate builder clarifications, flag unresolved
 choices and send substantive changes back through review if budget allows.

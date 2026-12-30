@@ -71,6 +71,8 @@ RESULT JSON (printed to stdout)
   "git_guard": {"available": true, "mutated_tree": false, ...},
   "results": [
     {"name": "claude", "cli": "claude", "ok": true,
+     "model": "<reported model or configured selector>",
+     "model_source": "reported",  # reported, configured, or unknown
      "session_id": "<feed this into next round's config>",
      "verdict": "<full text of the agent's answer>",
      "structured": null,        # parsed JSON when output_schema was set
@@ -106,6 +108,8 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
 
 
 # --------------------------------------------------------------------------
@@ -508,6 +512,7 @@ def _parse_claude_stream(stdout, want_structured=False):
     result_obj = None
     text_parts = []
     assistant_text = ""
+    model = None
 
     for ev in _iter_json_lines(stdout, strict=want_structured):
         if ev.get("session_id"):
@@ -518,6 +523,8 @@ def _parse_claude_stream(stdout, want_structured=False):
             cost_usd = ev.get("total_cost_usd")
 
         typ = ev.get("type")
+        if typ == "system" and ev.get("subtype") == "init" and _nonempty(ev.get("model")):
+            model = ev["model"]
         if typ == "result" or ev.get("subtype") in ("success", "error"):
             result_obj = ev
             continue
@@ -531,6 +538,8 @@ def _parse_claude_stream(stdout, want_structured=False):
 
         msg = ev.get("message")
         if isinstance(msg, dict):
+            if typ == "assistant" and _nonempty(msg.get("model")) and msg["model"] != "<synthetic>":
+                model = msg["model"]
             if isinstance(msg.get("usage"), dict):
                 usage = msg.get("usage")
             text = _extract_text_from_content(msg.get("content"))
@@ -553,7 +562,7 @@ def _parse_claude_stream(stdout, want_structured=False):
         verdict = result_obj.get("result", "").strip()
     if not verdict:
         verdict = (assistant_text or "".join(text_parts)).strip()
-    return result_obj, verdict, session_id, usage, cost_usd
+    return result_obj, verdict, session_id, usage, cost_usd, model
 
 
 def run_claude(agent, project_dir, prompt_text, timeout):
@@ -589,7 +598,7 @@ def run_claude(agent, project_dir, prompt_text, timeout):
     code, out, err, secs, timed_out = _run(cmd, project_dir, prompt_text, timeout)
 
     try:
-        obj, verdict, session_id, usage, cost_usd = _parse_claude_stream(
+        obj, verdict, session_id, usage, cost_usd, model = _parse_claude_stream(
             out, want_structured=bool(agent.get("_schema_text")))
     except ValueError as exc:
         return _result(agent, code, secs, timed_out, out, err, ok=False, verdict="",
@@ -601,7 +610,8 @@ def run_claude(agent, project_dir, prompt_text, timeout):
         tail = str(err or (obj or {}).get("result") or out)[-600:].strip()
         return _result(agent, code, secs, timed_out, out, err, ok=False,
                        verdict=verdict, session_id=session_id or agent.get("session_id"),
-                       cost_usd=cost_usd, error="claude failed or incomplete: " + tail)
+                       cost_usd=cost_usd, error="claude failed or incomplete: " + tail,
+                       reported_model=model)
 
     is_error = bool(obj and obj.get("is_error"))
     if obj and obj.get("subtype") not in (None, "success"):
@@ -621,7 +631,7 @@ def run_claude(agent, project_dir, prompt_text, timeout):
                   verdict=verdict,
                   session_id=session_id or agent.get("session_id"),
                   cost_usd=cost_usd,
-                  tokens=_token_summary(usage), error=error)
+                  tokens=_token_summary(usage), error=error, reported_model=model)
     res["usage"] = usage
     return res
 
@@ -629,6 +639,37 @@ def run_claude(agent, project_dir, prompt_text, timeout):
 # --------------------------------------------------------------------------
 # codex
 # --------------------------------------------------------------------------
+
+def _codex_session_model(session_id, started_at):
+    """Read the model for this invocation from its local turn context, if saved."""
+    if not session_id or not re.fullmatch(r"[0-9a-f-]{36}", session_id):
+        return None
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    model = None
+    try:
+        for rollout in (codex_home / "sessions").glob("*/*/*/rollout-*-%s.jsonl" % session_id):
+            with rollout.open(encoding="utf-8", errors="replace") as lines:
+                for line in lines:
+                    if '"turn_context"' not in line:
+                        continue
+                    for event in _iter_json_lines(line):
+                        if event.get("type") != "turn_context":
+                            continue
+                        payload = event.get("payload")
+                        candidate = payload.get("model") if isinstance(payload, dict) else None
+                        stamp = event.get("timestamp")
+                        if not _nonempty(candidate) or not isinstance(stamp, str):
+                            continue
+                        try:
+                            event_time = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+                        except (OverflowError, ValueError):
+                            continue
+                        if event_time >= started_at:
+                            model, started_at = candidate, event_time
+    except OSError:
+        pass
+    return model
+
 
 def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
     """Run the Codex CLI headless, inheriting the user's global permissions.
@@ -672,6 +713,7 @@ def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
     except OSError:
         pass
 
+    started_at = time.time()
     code, out, err, secs, timed_out = _run(cmd, project_dir, prompt_text, timeout)
 
     session_id = agent.get("session_id")
@@ -718,7 +760,8 @@ def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
     # `tokens` field; keep the raw usage object too for full fidelity.
     res = _result(agent, code, secs, timed_out, out, err, ok=ok,
                   verdict=verdict, session_id=session_id, cost_usd=None,
-                  tokens=_token_summary(usage), error=error)
+                  tokens=_token_summary(usage), error=error,
+                  reported_model=_codex_session_model(session_id, started_at))
     res["usage"] = usage
     return res
 
@@ -869,6 +912,7 @@ def _parse_agy_stream(stdout, want_structured=False):
     session_id = None
     result_obj = None
     usage = None
+    model = None
     step_order = []
     step_texts = {}
 
@@ -878,6 +922,10 @@ def _parse_agy_stream(stdout, want_structured=False):
             session_id = cid
 
         ev_type = ev.get("event")
+        if ev_type == "init":
+            init = ev.get("init")
+            if isinstance(init, dict) and _nonempty(init.get("model")):
+                model = init["model"]
         if ev_type == "step_update":
             su = ev.get("step_update")
             if isinstance(su, dict):
@@ -914,7 +962,7 @@ def _parse_agy_stream(stdout, want_structured=False):
             verdict = json.dumps(result_obj["structured_output"], ensure_ascii=False)
     if not verdict and step_order:
         verdict = "\n".join("".join(step_texts[i]) for i in step_order).strip()
-    return result_obj, verdict, session_id, usage
+    return result_obj, verdict, session_id, usage, model
 
 
 def run_agy(agent, project_dir, prompt_text, timeout):
@@ -956,7 +1004,7 @@ def run_agy(agent, project_dir, prompt_text, timeout):
 
     want_structured = bool(agent.get("output_schema"))
     try:
-        obj, verdict, session_id, usage = _parse_agy_stream(
+        obj, verdict, session_id, usage, model = _parse_agy_stream(
             out, want_structured=want_structured)
     except ValueError as exc:
         return _result(agent, code, secs, timed_out, out, err, ok=False, verdict="",
@@ -964,8 +1012,8 @@ def run_agy(agent, project_dir, prompt_text, timeout):
     if obj is None and not verdict:
         tail = (err or out)[-600:].strip()
         return _result(agent, code, secs, timed_out, out, err, ok=False,
-                       verdict="", session_id=agent.get("session_id"),
-                       cost_usd=None,
+                       verdict="", session_id=session_id or agent.get("session_id"),
+                       cost_usd=None, reported_model=model,
                        error="could not parse agy stream-json output. tail: " + tail)
 
     status = (obj or {}).get("status")
@@ -992,7 +1040,7 @@ def run_agy(agent, project_dir, prompt_text, timeout):
                   verdict=verdict,
                   session_id=session_id or agent.get("session_id"),
                   cost_usd=None,
-                  tokens=_token_summary(usage), error=error)
+                  tokens=_token_summary(usage), error=error, reported_model=model)
     res["usage"] = usage
     return res
 
@@ -1031,10 +1079,19 @@ def _token_summary(usage):
 
 
 def _result(agent, code, secs, timed_out, stdout, stderr, *, ok, verdict,
-            session_id, cost_usd, error, tokens=None):
+            session_id, cost_usd, error, tokens=None, reported_model=None):
+    configured_model = agent.get("model")
+    if reported_model:
+        model, model_source = reported_model, "reported"
+    elif _nonempty(configured_model):
+        model, model_source = configured_model, "configured"
+    else:
+        model, model_source = None, "unknown"
     return {
         "name": agent["name"],
         "cli": agent["cli"],
+        "model": model,
+        "model_source": model_source,
         "ok": ok,
         "session_id": session_id,
         "verdict": verdict,
@@ -1168,6 +1225,8 @@ def run_agent(agent, cfg):
     def _record_attempt(res):
         attempts.append({
             "ok": res.get("ok"),
+            "model": res.get("model"),
+            "model_source": res.get("model_source"),
             "timed_out": res.get("timed_out"),
             "exit_code": res.get("exit_code"),
             "duration_seconds": res.get("duration_seconds"),

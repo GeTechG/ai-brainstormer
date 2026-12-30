@@ -326,10 +326,11 @@ class AgyStreamParsing(unittest.TestCase):
                           "thinking_tokens": 30, "cache_read_tokens": 500,
                           "total_tokens": 1550}}}),
         ])
-        obj, verdict, sid, usage = rr._parse_agy_stream(stream)
+        obj, verdict, sid, usage, model = rr._parse_agy_stream(stream)
         self.assertEqual(obj["status"], "SUCCESS")
         self.assertEqual(verdict, "Hello world")
         self.assertEqual(sid, self.CID)
+        self.assertEqual(model, "gemini-4-neon-high")
         self.assertEqual(rr._token_summary(usage), {
             "input": 1000, "output": 50, "cache_read": 500,
             "cache_creation": 0, "total": 1550,
@@ -343,7 +344,7 @@ class AgyStreamParsing(unittest.TestCase):
             "response": '```json\n{"wrong": 1}\n```\n{"ok":true}\n',
             "structured_output": {"ok": True},
         }})
-        _, verdict, sid, _ = rr._parse_agy_stream(stream, want_structured=True)
+        _, verdict, sid, _, _ = rr._parse_agy_stream(stream, want_structured=True)
         self.assertEqual(sid, self.CID)
         self.assertEqual(json.loads(verdict), {"ok": True})
 
@@ -359,15 +360,15 @@ class AgyStreamParsing(unittest.TestCase):
                 "state": "ACTIVE", "step_type": "agent_response",
                 "text_delta": "part 2"}}),
         ])
-        obj, verdict, sid, _ = rr._parse_agy_stream(stream)
+        obj, verdict, sid, _, _ = rr._parse_agy_stream(stream)
         self.assertIsNone(obj)
         self.assertEqual(verdict, "part 1 part 2")
         self.assertEqual(sid, self.CID)
 
     def test_empty_or_garbage_stream(self):
-        self.assertEqual(rr._parse_agy_stream(""), (None, "", None, None))
+        self.assertEqual(rr._parse_agy_stream(""), (None, "", None, None, None))
         self.assertEqual(rr._parse_agy_stream("warning: blah\nnot json\n"),
-                         (None, "", None, None))
+                         (None, "", None, None, None))
 
 
 class AgyRunner(unittest.TestCase):

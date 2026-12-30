@@ -1,6 +1,7 @@
 """Offline regressions at the CLI, ledger and working-tree boundaries."""
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -167,6 +168,53 @@ class RoundContracts(unittest.TestCase):
                                   str(self.root / "last"))
         self.assertFalse(result["ok"])
         self.assertIn("quota", result["error"])
+
+    def test_claude_records_reported_model_in_round_and_attempt(self):
+        self.prompt.write_text("review")
+        stream = "\n".join(map(json.dumps, [
+            {"type": "system", "subtype": "init", "model": "opus"},
+            {"type": "assistant", "message": {"model": "claude-test-id"}},
+            {"type": "result", "subtype": "success", "result": "Reviewed"},
+        ]))
+        with patch.object(rr, "_run", return_value=(0, stream, "", 1, False)), \
+                patch("sys.stderr", io.StringIO()):
+            result = rr.run_agent(dict(self.agent, model="opus"), self.cfg)
+        self.assertTrue(result["ok"])
+        for item in (result, result["attempts"][0]):
+            self.assertEqual(item["model"], "claude-test-id")
+            self.assertEqual(item["model_source"], "reported")
+
+    def test_model_fallback_does_not_treat_cli_name_as_model(self):
+        for selector, source in ((None, "unknown"), ("opus", "configured")):
+            with self.subTest(selector=selector):
+                result = self.invoke("review", "Reviewed", model=selector)
+                self.assertEqual(result["model"], selector)
+                self.assertEqual(result["model_source"], source)
+
+    def test_codex_uses_only_current_turn_model(self):
+        session_id = "bfb79ff5-1c44-40a3-822c-820567bcad71"
+        sessions = self.root / "sessions/1970/01/01"
+        sessions.mkdir(parents=True)
+        rollout = sessions / f"rollout-1970-01-01T00-00-00-{session_id}.jsonl"
+        old = {"type": "turn_context", "timestamp": "1970-01-01T00:00:01Z",
+               "payload": {"model": "old-model"}}
+        current = dict(old, timestamp="1970-01-01T00:00:03Z",
+                       payload={"model": "current-model"})
+        stream = "\n".join(map(json.dumps, [
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Reviewed"}},
+            {"type": "turn.completed"},
+        ]))
+        agent = dict(self.agent, cli="codex", session_id=session_id)
+        for entries, model, source in (([old], None, "unknown"),
+                                       ([old, current], "current-model", "reported")):
+            with self.subTest(entries=entries), patch.dict(os.environ, CODEX_HOME=str(self.root)), \
+                    patch.object(rr.time, "time", return_value=2), \
+                    patch.object(rr, "_run", return_value=(0, stream, "", 1, False)):
+                rollout.write_text("\n".join(map(json.dumps, entries)), encoding="utf-8")
+                result = rr.run_codex(agent, str(self.root), "review", 1, str(self.root / "last"))
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["model"], model)
+                self.assertEqual(result["model_source"], source)
 
     def test_missing_binary_isolated(self):
         self.prompt.write_text("review")

@@ -60,6 +60,20 @@ Match agents by the `name` field, for example in Python:
 by_name = {result["name"]: result for result in output["results"]}
 ```
 
+Record `cli`, `model` and `model_source` with each round result. The source
+determines how to describe the model.
+
+- `reported` means the CLI identified the model in its output or session
+  metadata. Use the model identifier as reported (e.g. `Codex (gpt-5.4)`).
+- `configured` means only the requested selector is available. Label it as
+  configured (e.g. `Claude (configured: opus)`).
+- `unknown` or missing metadata means the run did not establish the exact
+  model. Write `model unknown` beside the CLI name. For a judge or participant
+  that produced no usable result, state that separately.
+
+The fields describe the final attempt. `attempts` preserves the attribution
+for each retry. These fields are separate from the launch configuration.
+
 Read `verdict` for brainstorms and `structured` for schema-based review.
 Record `duration_seconds`, `prompt_chars`, `prompt_hash`, `cost_usd` when
 reported or `tokens` otherwise. These describe the final attempt. See
