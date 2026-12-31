@@ -38,6 +38,10 @@ as a finding with its id and the nearest affected integration point.
    invent a changed line or treat every extra as a defect. Keep plan ids
    distinct from finding ids and link related findings.
 
+For authorized fixes, apply the [shared fix and regression checks](../SKILL.md#fix-the-cause)
+to plan gaps too. Compare earlier checks in `state.plan_trace` and related
+findings locally, including gaps only the respondent observed.
+
 A behavior that predates the diff stays `pre_existing: true` in a diff
 finding. Track the missing approved change separately in `state.plan_trace`
 even if no judge reports a regression. For example, an existing formatter

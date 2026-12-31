@@ -108,8 +108,19 @@ speculation, style and pre-existing issues. If you cannot inspect the change,
 return ERROR with the reason. Otherwise start with exactly one English line:
 ALLOW: <what you verified>
 BLOCK: <short reason>
-For BLOCK add one line per issue with path:line, failure and suggested fix.
+For BLOCK group counterexamples by shared root cause. Give one line per
+cause with path:line, concrete triggers, how they violate the invariant,
+impact and a focused fix. Avoid speculative architecture criticism.
 """
+
+BLOCK_GUIDANCE = """Verify each finding. Fix confirmed issues when authorized or rebut errors
+with evidence. Respect report-only scope. Before editing, identify the invariant,
+failure mechanism and responsible component. Compare earlier findings and fixes
+in this session by mechanism, even across files or symptoms. For a recurrence
+or related regression from a fix, reassess the implementation model and cover
+the reported and neighboring cases with regression tests before stopping again.
+Make the smallest coherent change that removes the cause. A local refactor can
+replace scattered special cases. Run relevant tests."""
 
 
 def _git(root, *args):
@@ -358,8 +369,7 @@ def hook(inp):
         _emit_allow(is_agy, f"{name}: limit of {MAX_STOP_BLOCK_VERDICTS} blocking verdicts reached. "
                     f"Stop allowed with unresolved findings:\n{reason}")
     elif decision == "block":
-        msg = ("%s found issues to fix (or rebut with evidence) before "
-               "stopping:\n%s" % (name, reason))
+        msg = f"{name} found issues. {BLOCK_GUIDANCE}\n\n{reason}"
         if is_agy:
             _emit({"decision": "continue", "reason": msg})
         else:

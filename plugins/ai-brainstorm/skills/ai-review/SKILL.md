@@ -86,7 +86,8 @@ Keep the frozen-diff judge blind. Never infer approval from a saved brainstorm.
 1. Build the [judge prompt](references/review-prompts.md) for this turn. Use
    the recorded scope every time. Standard judges read the current tree.
    In live reviews pass the user's focus and constraints without your preferred
-   conclusion. On resume include prior outstanding ids, responses and answers.
+   conclusion. Only resumed standard and specialist judges receive their
+   prior outstanding ids, responses and answers.
 2. Write `.raw/round-N-<name>.prompt.md` and `.raw/round-N.config.json`.
    Copy `scope` into each config. Pin `expected_fingerprint` when continuing
    on the same snapshot. Each judge requires `read_only: true` and the
@@ -109,8 +110,9 @@ Keep the frozen-diff judge blind. Never infer approval from a saved brainstorm.
    reply cannot close a material finding. Require judge-confirmed `resolved`
    or `rebutted` with specific evidence. Frozen diffs have separate closure rules.
 5. For each open material issue, trace the cited path, trigger, consequence
-   and existing safeguards. Confirmed → fix minimally and run relevant
-   tests. Incorrect → rebut with a concrete counterexample or evidence.
+   and existing safeguards. Rebut incorrect findings with concrete evidence.
+   For confirmed issues [identify the cause](#fix-the-cause) and apply
+   authorized fixes.
    Record `response` with `action` (`fixed`, `rebutted` or `deferred`),
    `evidence` and `note`. Relay blocking judge questions only if the answer
    cannot be established locally. Do not edit or commit on a report-only
@@ -121,6 +123,37 @@ Keep the frozen-diff judge blind. Never infer approval from a saved brainstorm.
    unrelated files or push. Repeat on the updated scope while a specific
    check can change the result. Respect `max_rounds` (default 4). At the cap
    distinguish unverified fixes from judge-confirmed resolutions.
+
+## Fix the cause
+
+Before editing, identify the invariant (what must always hold), how the
+code violates it and which component should enforce it. Compare the failure
+mechanism with earlier findings and fixes in `findings.json`, including
+closed issues. In the existing response note, briefly link related rounds
+and ids by mechanism even when the id, file or symptom changed. Keep each
+finding's status and evidence separate. Do this locally, without another
+judge call.
+
+If the mechanism recurs or a previous fix caused a related regression,
+reassess the implementation model before patching or requesting another
+review. Which assumption failed? Trace the decisions and state transitions
+across the reported and neighboring paths. Check whether each path can
+bypass the owner or make a conflicting decision.
+
+Fix minimally with the smallest coherent change that removes the failure
+mechanism. A direct correction is enough for a simple defect. A localized
+refactor is appropriate when it removes duplicated decisions, contradictory
+states or scattered special cases. Avoid layering flags or guards for
+individual examples and leave unrelated code alone.
+
+Run relevant tests for every fix. For recurrences and related regressions,
+require tests that assert the same invariant for the reported scenario,
+earlier examples and representative neighboring cases. Add or extend tests
+as needed and run them before requesting another review. Consider
+deterministic event permutations, controlled clocks, failure injection or
+property-based tests where applicable. Record results in the existing
+response evidence.
+If required coverage is unavailable, report the gap and keep it open.
 
 ## Finish and cleanup
 

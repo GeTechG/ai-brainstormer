@@ -69,5 +69,7 @@ serves all four hosts:
   message as context when available, and answers `ALLOW:`/`BLOCK:` on its first
   line. Any gate failure (CLI missing, timeout, incomplete review, unparseable answer) **fails
   open** with a visible warning rather than trapping the session.
-- When a stop is blocked, treat the reason like a judge finding: confirm it at
-  the cited location, then fix or rebut.
+- On a block, verify the cited behavior and rebut errors with evidence.
+  For authorized fixes follow the [shared fix and regression checks](../SKILL.md#fix-the-cause).
+  Compare mechanisms using earlier blocks and fixes in the current session.
+  The gate needs no separate review directory or extra judge call.

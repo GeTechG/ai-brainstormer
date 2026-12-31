@@ -81,9 +81,12 @@ Use `results[].structured` after a successful call.
 In `state.json` append to `rounds` one entry per result with round number,
 agent name, verdict, duration, cost or tokens and any coverage gap.
 In `findings.json` keep the latest fields for each id, plus a `history`
-array with each round's status, evidence and respondent action. Send only
-the relevant prior entries when resuming. Keep local history fields out of
-the schema-constrained response.
+array with each round's status, evidence and respondent action. Preserve
+links to related rounds and ids in the response notes so a resumed
+respondent can recognize the same failure mechanism after a fix. Send only
+the relevant prior issues and replies to a resumed standard or specialist
+judge. Keep local history fields out of the schema-constrained response
+and all prior records out of frozen prompts.
 
 For partial, failed or interrupted rounds preserve the records. The runner
 cannot verify citations, establish the truth of a rebuttal or detect a judge

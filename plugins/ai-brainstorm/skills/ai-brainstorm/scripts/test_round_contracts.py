@@ -142,6 +142,48 @@ class RoundContracts(unittest.TestCase):
         self.assertTrue(review([resolved]))
         self.assertTrue(review([dict(finding, pre_existing=True)]))
 
+    def test_review_prompt_inputs_keep_history_out_of_frozen_diffs(self):
+        refs = Path(__file__).resolve().parents[2] / "ai-review/references"
+        templates = (refs / "review-prompts.md").read_text()
+        shared, live, specialist, frozen, update, decision = (
+            block.split("```", 1)[0] for block in templates.split("```text\n")[1:])
+
+        # A fresh frozen judge must need only the artifact and the id prefix.
+        diff = "+    job.finish(result)"
+        blind = (shared + frozen + decision).format(DIFF=diff, ID_PREFIX="F")
+        self.assertIn(diff, blind)
+
+        for scope, inputs in (
+            (live, dict(SCOPE_AND_COMMANDS="git diff HEAD", DIMENSIONS="correctness")),
+            (specialist, dict(AREA_SCOPE="jobs", SPECIALTY_DIMENSIONS="correctness")),
+        ):
+            prior = "Earlier finding and respondent reply"
+            resumed = (shared + scope + update + decision).format(
+                **inputs, ID_PREFIX="F", USER_FOCUS="", USER_ANSWERS="",
+                PRIOR_FINDINGS_AND_RESPONSES=prior)
+            self.assertIn(prior, resumed)
+
+    def test_grouped_counterexamples_preserve_individual_closure(self):
+        refs = Path(__file__).resolve().parents[2] / "ai-review/references"
+        schema = json.loads((refs / "findings.schema.json").read_text())
+        first = dict(id="F1", severity="important", dimension="correctness",
+                     file="worker.py", line="2", claim="Only the first event may notify",
+                     evidence="Cancel then complete or fail emits a second notification",
+                     fix_suggestion="Enforce this in Job.finish", confidence=1,
+                     pre_existing=False, status="open")
+        second = dict(first, id="F2", file="ui.py",
+                      evidence="Complete then cancel also emits a second notification")
+
+        def check(verdict, findings):
+            answer = dict(summary="Checked event orderings.", questions=[],
+                          verdict=verdict, findings=findings)
+            return rr._parse_structured(json.dumps(answer), schema, required_ids=["F1", "F2"])[1]
+
+        fixed = dict(first, status="resolved", evidence="Late worker callbacks now return early")
+        self.assertIsNotNone(check("CLEAN", [fixed]))
+        self.assertIsNotNone(check("CLEAN", [fixed, second]))
+        self.assertIsNone(check("CHANGES_REQUESTED", [fixed, second]))
+
     def test_incomplete_is_not_clean_or_a_format_retry(self):
         schema = Path(__file__).resolve().parents[2] / "ai-review/references/findings.schema.json"
         answer = json.dumps(dict(summary="Cannot resolve the base commit", findings=[],

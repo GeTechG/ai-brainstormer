@@ -59,6 +59,34 @@ class Fingerprint(unittest.TestCase):
 
 
 class HookState(unittest.TestCase):
+    def test_block_delivers_fix_guidance_to_respondent_on_each_host(self):
+        issue = "job.py:8 - two terminal events notify twice"
+        verdict = {"ok": True, "verdict": "BLOCK: duplicate notification\n" + issue}
+        for host in ("codex", "claude", "agy", "opencode"):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as root:
+                subprocess.run(["git", "init", "-q", root], check=True, capture_output=True)
+                with open(os.path.join(root, "job.py"), "w") as fh:
+                    fh.write("changed")
+                _, path, _ = sg._repo(root)
+                sg._save(path, {"enabled": True, "cli": "claude"})
+                buf = io.StringIO()
+                with patch.object(sg.rr, "run_claude", return_value=verdict) as judge, \
+                        redirect_stdout(buf):
+                    sg.hook({"cwd": root, "host": host, "last_assistant_message": "Finished."})
+
+                judge.assert_called_once()
+                agent, _, prompt, _ = judge.call_args.args
+                self.assertTrue(agent["read_only"])
+                self.assertIsNone(agent["session_id"])
+                self.assertIn("Finished.", prompt)
+                self.assertIn("root cause", prompt)
+                self.assertIn("invariant", prompt)
+                out = json.loads(buf.getvalue())
+                self.assertEqual(out["decision"], "continue" if host == "agy" else "block")
+                self.assertIn(issue, out["reason"])
+                self.assertIn(sg.BLOCK_GUIDANCE, out["reason"])
+                self.assertNotIn(sg.BLOCK_GUIDANCE, prompt)
+
     def test_stop_review_limit_ends_continuation_and_resets_on_new_turn(self):
         for host in ("codex", "claude"):
             with self.subTest(host=host), tempfile.TemporaryDirectory() as root:

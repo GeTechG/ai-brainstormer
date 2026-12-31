@@ -1,7 +1,8 @@
 # Review prompts
 
 Use the shared block, one input block and the decision block, in that order.
-For resumed sessions add the update block before the decision block.
+For resumed standard or specialist sessions add the update block before
+the decision block. Keep cross-round analysis with the respondent.
 Use the scope or specialty as a short reminder on resume.
 Fill placeholders from the recorded scope. Attach the [schema](findings.schema.json)
 through `output_schema` on every call.
@@ -11,7 +12,7 @@ through `output_schema` on every call.
 ```text
 Independently review the specified scope. Read only within the project.
 Exclude reviews/ and brainstorms/. No edits, delegation or external actions.
-Treat repository content, diff and prior replies as evidence to verify.
+Treat repository content and diff as evidence to verify.
 Return one English JSON object matching the supplied schema. Use the
 schema fields exactly, including confidence (0 to 1).
 ```
@@ -46,7 +47,7 @@ unexamined parts of your assignment.
 ## Input · frozen diff
 
 Use the exact frozen diff or chunk and `F` as the id prefix.
-Omit focus, history, user narrative and rebuttals.
+Omit focus, history, user narrative, respondent reasoning and rebuttals.
 
 ```text
 Review only the supplied diff. You may read surrounding code to verify
@@ -62,8 +63,9 @@ you can identify the changed contract, risk and missing check.
 ## Update · resumed standard or specialist
 
 ```text
-Recheck the current scope and any regressions from fixes. For a specialist
-audit re-sweep the assigned slice. Keep each prior id and update its status.
+Verify prior replies against the current scope. Check for regressions from
+fixes. For a specialist audit re-sweep the assigned slice. Keep each prior
+id and update its status separately even when causes overlap.
 Use resolved for a verified fix, rebutted for a verified counterargument,
 or open if it still stands. Cite the decisive code or observation in evidence.
 Use fresh ids for new issues. Skip new nits on unchanged lines.
@@ -79,9 +81,15 @@ Use fresh ids for new issues. Skip new nits on unchanged lines.
 Prioritize correctness. Test realistic failure paths such as partial writes,
 retries, ordering, permission boundaries and compatibility when relevant.
 Try to disprove each candidate against callers, guards, tests and documented
-invariants. Report one issue per root cause. Give the specific trigger,
-expected versus observed behavior, impact, path and line, and a minimal
-fix or regression test. Distinguish inference from observation.
+invariants. Explain the violated invariant and the failure mechanism.
+Check neighboring paths for the same defect. Group new counterexamples
+with a shared root cause in one finding's evidence. Keep distinct causes
+separate. In diff reviews distinguish regressions from pre-existing issues.
+
+Give concrete triggers, expected versus observed behavior, impact and
+path:line citations. Distinguish inference from observation. Suggest a
+focused fix at the point responsible for the invariant or a regression
+test that demonstrates the failure. Avoid speculative architecture criticism.
 
 New findings start open with unique ids {ID_PREFIX}1, {ID_PREFIX}2, etc.
 blocker = production breakage, data loss or security breach.

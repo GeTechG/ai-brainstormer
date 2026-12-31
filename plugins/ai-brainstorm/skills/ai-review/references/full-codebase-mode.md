@@ -36,9 +36,11 @@ when the same specialty covers different areas. Empty `areas` means all source.
   `pre_existing: false`. All material problems count, regardless of age.
 - Run a batch of specialists together (roughly six at most). Finish every
   batch on the same revision before editing. Check each result and guard.
-  Persist sessions and findings by name and id. Keep duplicate reports of a
-  root cause linked to their original ids so one fix can address them all.
-- Verify findings and apply authorized fixes sequentially. Resume each
+  Persist sessions and findings by name and id. As respondent, link shared
+  failure mechanisms across specialists, areas and rounds. Preserve each
+  original id and its closure requirements.
+- Verify findings and apply authorized fixes sequentially using the
+  [shared fix and regression checks](../SKILL.md#fix-the-cause). Resume each
   specialist on its slice with its own prior ids. Re-sweep for regressions
   and missed issues. Wait for every assignment before declaring clean.
 - Name actual coverage, skipped areas and unverified findings in the final
