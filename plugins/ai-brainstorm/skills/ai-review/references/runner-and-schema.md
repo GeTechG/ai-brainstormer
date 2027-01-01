@@ -15,10 +15,12 @@ A separate CLI alone does not establish model diversity.
 
 ## Config
 
-Use absolute paths. Include `scope` in every review config. The runner
+Use absolute paths. Include `scope` in every review config. For default
+diff reviews use the [incremental configs](incremental-review.md) and their
+closure rules. The runner
 accepts one judge per diff or chunk. Only `scope.mode: "full-codebase"`
 allows multiple specialists. Start each with `session_id: null` and
-`required_ids: []`. This example resumes a standard judge.
+`required_ids: []`. This legacy example resumes a live judge.
 
 ```json
 {
@@ -56,12 +58,14 @@ participate in mutation detection during a call when visible to Git.
    unavailable snapshot fails before launch. Reuse completed work only if
    scope, assignment, model settings, prompt, schema and frozen inputs still
    match. Save those inputs or their hashes in `.raw/`. A format repair's
-   `prompt_hash` describes the repair.
+   `prompt_hash` describes the repair. Use `attempts[0].prompt_hash` for
+   the original assembled text, including any prefix or frozen artifact.
 3. On drift or missing prior fingerprint retain history and outstanding ids,
    invalidate prior coverage and recheck the full current scope in fresh
-   sessions. Rebuild frozen inputs. After **intentional fixes**, also start
-   a new snapshot without the old pin, resuming standard/specialist sessions
-   with prior issues. Never combine clean results across snapshots.
+   sessions. Rebuild frozen inputs. After **intentional fixes**, take
+   a new fingerprint without the old pin. Pin it before launching. Use
+   the saved checkpoint for incremental updates and prior ids for resumed
+   specialists. Never combine clean results across snapshots.
 
 ## Read the verdict
 
@@ -69,7 +73,9 @@ The CLI receives [findings.schema.json](findings.schema.json) through
 `--output-schema` (Codex) or `--json-schema` (Claude, agy). The runner checks
 the schema, unique and required ids, nonempty citations and agreement between
 verdict and blocking findings. It can retry a malformed answer once.
-Use `results[].structured` after a successful call.
+Use `results[].structured` after a successful call. In incremental mode
+the top-level `diff_review.status` determines whether a full check is still
+required. A clean update alone cannot clear a review.
 
 - `CLEAN` means no open in-scope blocker or important issue in this result.
   Check it against the merged record and coverage in `summary`.
@@ -79,7 +85,8 @@ Use `results[].structured` after a successful call.
   the blocker and retry only the missing work when feasible.
 
 In `state.json` append to `rounds` one entry per result with round number,
-agent name, verdict, duration, cost or tokens and any coverage gap.
+agent name, verdict, duration, per-attempt cost, tokens and
+`cache_read_fraction` when available, and any coverage gap.
 In `findings.json` keep the latest fields for each id, plus a `history`
 array with each round's status, evidence and respondent action. Preserve
 links to related rounds and ids in the response notes so a resumed

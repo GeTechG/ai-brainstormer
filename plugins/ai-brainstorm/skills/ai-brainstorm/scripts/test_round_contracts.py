@@ -150,7 +150,7 @@ class RoundContracts(unittest.TestCase):
 
         # A fresh frozen judge must need only the artifact and the id prefix.
         diff = "+    job.finish(result)"
-        blind = (shared + frozen + decision).format(DIFF=diff, ID_PREFIX="F")
+        blind = (shared + decision + frozen).format(DIFF=diff, ID_PREFIX="F")
         self.assertIn(diff, blind)
 
         for scope, inputs in (
@@ -158,7 +158,7 @@ class RoundContracts(unittest.TestCase):
             (specialist, dict(AREA_SCOPE="jobs", SPECIALTY_DIMENSIONS="correctness")),
         ):
             prior = "Earlier finding and respondent reply"
-            resumed = (shared + scope + update + decision).format(
+            resumed = (shared + decision + scope + update).format(
                 **inputs, ID_PREFIX="F", USER_FOCUS="", USER_ANSWERS="",
                 PRIOR_FINDINGS_AND_RESPONSES=prior)
             self.assertIn(prior, resumed)

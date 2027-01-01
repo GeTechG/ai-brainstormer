@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "ai-brainstorm",
-  "version": "1.16.2",
+  "version": "1.17.0",
   "description": "Cross-model brainstorming, joint research with source checks, and independent code review for Claude Code, Codex, opencode, and Antigravity.",
   "author": {
     "name": "sergey"

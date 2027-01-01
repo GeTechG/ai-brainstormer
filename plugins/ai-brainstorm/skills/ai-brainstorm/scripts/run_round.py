@@ -44,6 +44,12 @@ ROUND CONFIG JSON
 }
   - session_id null/absent  -> fresh session (round 1)
   - session_id set          -> resume that session (round 2+)
+  - prefix_file             -> optional stable instructions before prompt_file
+  - frozen_diff_file        -> use the bundled blind review prompt and this
+                               artifact instead of prefix_file and prompt_file
+  - top-level diff_review   -> pinned full/update/final workflow, see
+                               ai-review/references/incremental-review.md
+  - tool_output_token_limit -> optional positive per-tool limit for Codex
   - read_only true          -> codex only: force `sandbox_mode="read-only"` and
                                `approval_policy="never"` for this run instead
                                of inheriting ~/.codex/config.toml (claude,
@@ -53,7 +59,7 @@ ROUND CONFIG JSON
   - output_schema <abs path> -> JSON Schema the final answer must match. claude
                                and agy get it via --json-schema, codex via
                                --output-schema (enforced by the CLI);
-                               opencode gets it appended to the prompt. The
+                               opencode gets it before the prompt body. The
                                answer is validated, retried once in the same
                                session on mismatch, and returned parsed as
                                `structured`.
@@ -80,8 +86,9 @@ RESULT JSON (printed to stdout)
      "prompt_hash": "sha256:...",
      "exit_code": 0, "duration_seconds": 123.4, "timed_out": false,
      "cost_usd": 0.42,
-     "tokens": {"input": 12, "output": 800, "cache_read": 40000,
-                "cache_creation": 0, "total": 40812},
+     "cache_read_fraction": 0.8,
+     "tokens": {"input": 200, "output": 50, "cache_read": 800,
+                "cache_creation": 0, "total": 1050},
      "error": null}
 
 `cost_usd` is the dollar cost when the CLI reports one (claude and opencode),
@@ -315,16 +322,21 @@ def _parse_structured(verdict, schema, required_ids=()):
     return (None, error) if error else (obj, None)
 
 
+def _repair_context(previous_verdict):
+    if previous_verdict is None:
+        return "Correct your immediately preceding answer in this session."
+    return "<previous_answer>\n%s\n</previous_answer>" % previous_verdict
+
+
 def _schema_retry_prompt(previous_verdict, validation_error, schema):
     return """Read only. Do not use tools. Correct this validation error: %s
-<previous_answer>
 %s
-</previous_answer>
 Return exactly one JSON object matching the schema. Preserve evidence and
 outstanding issues. Report incomplete coverage if conflicting verdicts
 cannot be reconciled from the available evidence.
 %s
-""" % (validation_error, previous_verdict, json.dumps(schema, separators=(",", ":")))
+""" % (validation_error, _repair_context(previous_verdict),
+       json.dumps(schema, separators=(",", ":")) if schema is not None else "")
 
 
 # Composite ledger used by the symmetric_deliberation mode. Unlike the
@@ -467,15 +479,13 @@ def _ledger_retry_prompt(previous_verdict, validation_error, expected):
     }[expected]
     return """Read only. Do not use tools. Preserve your substantive answer.
 Validation error: %s
-<previous_answer>
 %s
-</previous_answer>
 Return the corrected answer with one fenced JSON block. Follow the example
 shape with your actual ids and values. Leave unsupported closures open.
 ```json
 %s
 ```
-""" % (validation_error, previous_verdict, example)
+""" % (validation_error, _repair_context(previous_verdict), example)
 
 
 # --------------------------------------------------------------------------
@@ -611,7 +621,7 @@ def run_claude(agent, project_dir, prompt_text, timeout):
         return _result(agent, code, secs, timed_out, out, err, ok=False,
                        verdict=verdict, session_id=session_id or agent.get("session_id"),
                        cost_usd=cost_usd, error="claude failed or incomplete: " + tail,
-                       reported_model=model)
+                       tokens=_token_summary(usage), reported_model=model)
 
     is_error = bool(obj and obj.get("is_error"))
     if obj and obj.get("subtype") not in (None, "success"):
@@ -640,35 +650,54 @@ def run_claude(agent, project_dir, prompt_text, timeout):
 # codex
 # --------------------------------------------------------------------------
 
-def _codex_session_model(session_id, started_at):
-    """Read the model for this invocation from its local turn context, if saved."""
-    if not session_id or not re.fullmatch(r"[0-9a-f-]{36}", session_id):
-        return None
+def _codex_session_info(session_id, started_at):
+    """Read the current model and last pre-launch token total in one pass."""
+    if not _nonempty(session_id) or not re.fullmatch(r"[0-9a-f-]{36}", session_id):
+        return None, None
     codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    model = None
+    model, model_time = None, started_at
+    baseline, baseline_time = None, -math.inf
     try:
         for rollout in (codex_home / "sessions").glob("*/*/*/rollout-*-%s.jsonl" % session_id):
             with rollout.open(encoding="utf-8", errors="replace") as lines:
                 for line in lines:
-                    if '"turn_context"' not in line:
+                    if '"turn_context"' not in line and '"token_count"' not in line:
                         continue
                     for event in _iter_json_lines(line):
-                        if event.get("type") != "turn_context":
-                            continue
                         payload = event.get("payload")
-                        candidate = payload.get("model") if isinstance(payload, dict) else None
                         stamp = event.get("timestamp")
-                        if not _nonempty(candidate) or not isinstance(stamp, str):
+                        if not isinstance(payload, dict) or not isinstance(stamp, str):
                             continue
                         try:
                             event_time = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
-                        except (OverflowError, ValueError):
+                        except (OSError, OverflowError, ValueError):
                             continue
-                        if event_time >= started_at:
-                            model, started_at = candidate, event_time
+                        if (event.get("type") == "turn_context" and event_time >= model_time
+                                and _nonempty(payload.get("model"))):
+                            model, model_time = payload["model"], event_time
+                        elif (event.get("type") == "event_msg" and payload.get("type") == "token_count"
+                              and baseline_time <= event_time < started_at
+                              and isinstance(payload.get("info"), dict)):
+                            baseline = payload["info"].get("total_token_usage")
+                            baseline_time = event_time
     except OSError:
-        pass
-    return model
+        baseline = None
+    return model, baseline
+
+
+def _codex_tokens(usage, baseline):
+    """Codex counts cache reads inside input and reasoning inside output."""
+    if not isinstance(usage, dict) or not isinstance(baseline, dict):
+        return None
+    delta = {}
+    for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
+        after, before = usage.get(key), baseline.get(key)
+        if type(after) is not int or type(before) is not int or not 0 <= before <= after:
+            return None
+        delta[key] = after - before
+    if baseline["cached_input_tokens"] > baseline["input_tokens"]:
+        return None
+    return _token_summary(delta)
 
 
 def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
@@ -700,6 +729,13 @@ def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
     if agent.get("effort"):
         # -c also works on versions predating --effort.
         cmd += ["-c", "model_reasoning_effort=%s" % agent["effort"]]
+    limit = agent.get("tool_output_token_limit")
+    if limit is not None:
+        if type(limit) is not int or limit <= 0:
+            return _result(agent, -1, 0, False, "", "", ok=False, verdict="",
+                           session_id=agent.get("session_id"), cost_usd=None,
+                           error="tool_output_token_limit must be a positive integer")
+        cmd += ["-c", "tool_output_token_limit=%d" % limit]
     if agent.get("read_only"):
         # Hard OS sandbox for judges, regardless of the user's global
         # sandbox_mode (e.g. workspace-write). Works for `exec resume` too.
@@ -732,9 +768,10 @@ def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
                 last_agent_msg = item["text"]
         if ev.get("type") == "turn.failed":
             failure = str(ev.get("error") or "turn.failed")
-        if ev.get("type") == "turn.completed":
-            completed = True
-            usage = ev.get("usage")
+        if ev.get("type") in ("turn.completed", "turn.failed"):
+            completed = ev["type"] == "turn.completed"
+            if isinstance(ev.get("usage"), dict):
+                usage = ev["usage"]
 
     verdict = ""
     try:
@@ -756,12 +793,16 @@ def run_codex(agent, project_dir, prompt_text, timeout, last_msg_file):
     elif not verdict:
         tail = (err or out)[-600:].strip()
         error = "codex produced no agent message. tail: " + tail
-    # codex reports no dollar cost, so surface its tokens in the symmetric
-    # `tokens` field; keep the raw usage object too for full fidelity.
+    model, baseline = _codex_session_info(session_id, started_at)
+    if not agent.get("session_id"):
+        baseline = dict(input_tokens=0, cached_input_tokens=0, output_tokens=0)
+    elif session_id != agent["session_id"]:
+        baseline = None
+    elif agent.get("_previous_usage") is not None:
+        baseline = agent["_previous_usage"]
     res = _result(agent, code, secs, timed_out, out, err, ok=ok,
                   verdict=verdict, session_id=session_id, cost_usd=None,
-                  tokens=_token_summary(usage), error=error,
-                  reported_model=_codex_session_model(session_id, started_at))
+                  tokens=_codex_tokens(usage, baseline), error=error, reported_model=model)
     res["usage"] = usage
     return res
 
@@ -1071,6 +1112,10 @@ def _token_summary(usage):
     out = _g("output_tokens", "output") + _g("thinking_tokens")
     cache_read = _g("cache_read_input_tokens", "cached_input_tokens", "cache_read_tokens")
     cache_create = _g("cache_creation_input_tokens")
+    if "cached_input_tokens" in usage:
+        inp -= cache_read
+        if inp < 0:
+            return None
     total = inp + out + cache_read + cache_create
     if total == 0:
         return None
@@ -1087,6 +1132,7 @@ def _result(agent, code, secs, timed_out, stdout, stderr, *, ok, verdict,
         model, model_source = configured_model, "configured"
     else:
         model, model_source = None, "unknown"
+    inputs = tokens["total"] - tokens["output"] if tokens else 0
     return {
         "name": agent["name"],
         "cli": agent["cli"],
@@ -1102,6 +1148,7 @@ def _result(agent, code, secs, timed_out, stdout, stderr, *, ok, verdict,
         "timed_out": timed_out,
         "cost_usd": cost_usd,
         "tokens": tokens,
+        "cache_read_fraction": tokens["cache_read"] / inputs if inputs else None,
         "error": error,
         "_stdout": stdout,
         "_stderr": stderr,
@@ -1123,27 +1170,70 @@ def _is_retryable(res):
     err = (res.get("error") or "").lower()
     if not err:
         return False
-    auth_markers = ("auth", "login", "logged in", "unauthor", "401", "403",
-                    "credential", "api key", "api-key", "forbidden",
-                    "permission denied")
-    if any(m in err for m in auth_markers):
+    permanent = ("auth", "login", "logged in", "unauthor", "401", "403",
+                 "credential", "api key", "api-key", "forbidden", "permission denied",
+                 "quota reached", "quota exceeded", "quota exhausted", "insufficient_quota",
+                 "usage limit reached", "usage_limit_reached", "hit your usage limit",
+                 "credit balance is too low", "no conversation found", "no session found",
+                 "session not found", "thread not found", "conversation not found")
+    if any(m in err for m in permanent):
         return False
     return True
 
 
-def run_agent(agent, cfg):
+def _frozen_prompt(agent):
+    """Build a blind prompt with one stable prefix and the exact artifact last."""
+    if ("prompt_file" in agent or "prefix_file" in agent or agent.get("session_id")
+            or agent.get("required_ids") or agent.get("read_only") is not True
+            or not agent.get("output_schema")
+            or agent["cli"] not in ("claude", "codex", "agy", "antigravity")):
+        raise ValueError("frozen_diff_file requires a fresh read-only review judge with "
+                         "output_schema, no prompt_file or prefix_file and no prior ids")
+    diff = Path(agent["frozen_diff_file"]).read_bytes().decode("utf-8")
+    if not diff.strip():
+        raise ValueError("empty frozen diff")
+    return _full_prompt(diff)
+
+
+def _full_prompt(diff, brief=""):
+    path = Path(__file__).resolve().parents[2] / "ai-review/references/review-prompts.md"
+    templates = path.read_text(encoding="utf-8")
+
+    def block(heading):
+        section = templates.partition("\n## " + heading + "\n")[2].partition("\n## ")[0]
+        body, end, _ = section.partition("```text\n")[2].partition("\n```")
+        if not end or not body:
+            raise ValueError("missing review prompt block: " + heading)
+        return body + "\n"
+
+    # Preserve CRLF and literal placeholders in the diff. Never format it twice.
+    template = "\n".join((block("Shared block"), block("Decision block"), "{BRIEF}",
+                           block("Input · frozen diff")))
+    return template.format(ID_PREFIX="F", DIFF=diff, BRIEF=brief)
+
+
+def run_agent(agent, cfg, review_prompt=None):
     project_dir = cfg["project_dir"]
     raw_dir = cfg["raw_dir"]
     timeout = int(cfg.get("timeout_seconds", 1800))
     rnd = cfg.get("round", 0)
 
     try:
-        with open(agent["prompt_file"], "r", encoding="utf-8") as fh:
-            prompt_text = fh.read()
+        if review_prompt is not None:
+            prompt_text = review_prompt
+        elif "frozen_diff_file" in agent:
+            if "scope" not in cfg or cfg["scope"].get("mode") == "full-codebase":
+                raise ValueError("frozen_diff_file requires diff review scope")
+            prompt_text = _frozen_prompt(agent)
+        else:
+            prompt_text = Path(agent["prompt_file"]).read_text(encoding="utf-8")
+            if "prefix_file" in agent:
+                prefix = Path(agent["prefix_file"]).read_text(encoding="utf-8")
+                prompt_text = prefix + "\n\n" + prompt_text
     except Exception as exc:
         return _result(agent, -1, 0.0, False, "", "", ok=False, verdict="",
                        session_id=agent.get("session_id"), cost_usd=None,
-                       error="could not read prompt_file: %s" % exc)
+                       error="could not load prompt: %s" % exc)
 
     schema = None
     if agent.get("output_schema"):
@@ -1158,18 +1248,18 @@ def run_agent(agent, cfg):
         agent = dict(agent, _schema_text=schema_text)
         if agent["cli"] == "opencode":
             # opencode has no schema flag: enforce by instruction + validation.
-            prompt_text += ("\n\n# Output format\n\nReturn ONLY one JSON object "
-                            "(no prose, no code fences) matching this JSON "
-                            "Schema:\n\n" + schema_text)
+            prompt_text = ("# Output format\n\nReturn ONLY one JSON object "
+                           "(no prose, no code fences) matching this JSON "
+                           "Schema:\n\n" + schema_text + "\n\n" + prompt_text)
 
     required_ids = agent.get("required_ids", [])
-    expected_ledger = agent["ledger"] if "ledger" in agent else _expected_ledger_kind(prompt_text)
     if not isinstance(required_ids, list) or not all(map(_nonempty, required_ids)):
         return _result(agent, -1, 0, False, "", "", ok=False, verdict="",
                        session_id=agent.get("session_id"), cost_usd=None,
                        error="required_ids must be an array of nonempty strings")
-    if schema is not None:
-        expected_ledger = None
+    expected_ledger = None
+    if schema is None:
+        expected_ledger = agent["ledger"] if "ledger" in agent else _expected_ledger_kind(prompt_text)
     if expected_ledger not in (None, "stance", "deliberation", "objections", "responses"):
         return _result(agent, -1, 0, False, "", "", ok=False, verdict="",
                        session_id=agent.get("session_id"), cost_usd=None,
@@ -1195,8 +1285,9 @@ def run_agent(agent, cfg):
             return _dispatch(prompt_override, agent_override)
         except (OSError, subprocess.SubprocessError) as exc:
             # A missing participant must not discard parallel results.
-            return _result(agent, -1, 0, False, "", "", ok=False, verdict="",
-                           session_id=agent.get("session_id"), cost_usd=None,
+            active_agent = agent_override or agent
+            return _result(active_agent, -1, 0, False, "", "", ok=False, verdict="",
+                           session_id=active_agent.get("session_id"), cost_usd=None,
                            error="cannot launch %s: %s" % (cli, exc))
 
     def _dispatch(prompt_override, agent_override):
@@ -1230,10 +1321,30 @@ def run_agent(agent, cfg):
             "timed_out": res.get("timed_out"),
             "exit_code": res.get("exit_code"),
             "duration_seconds": res.get("duration_seconds"),
+            "tokens": res.get("tokens"),
+            "cache_read_fraction": res.get("cache_read_fraction"),
+            "cost_usd": res.get("cost_usd"),
+            "prompt_chars": res.get("prompt_chars"),
+            "prompt_hash": res.get("prompt_hash"),
             "error": res.get("error"),
             "_stdout": res.get("_stdout", ""),
             "_stderr": res.get("_stderr", ""),
         })
+
+    def _repair(res, error):
+        # Resume the answer being repaired. Only a sessionless CLI needs a copy.
+        sid = res.get("session_id")
+        retry_agent = dict(agent, session_id=sid)
+        previous = None if sid else res["verdict"]
+        if cli == "codex" and sid:
+            retry_agent["_previous_usage"] = res.get("usage")
+        if schema is not None:
+            # Native schema flags are still sent on every attempt.
+            inline = schema if cli == "opencode" and not sid else None
+            prompt = _schema_retry_prompt(previous, error, inline)
+        else:
+            prompt = _ledger_retry_prompt(previous, error, expected_ledger)
+        return _invoke(prompt, retry_agent)
 
     # One automatic retry for transient (non-timeout, non-auth) failures - a
     # dropped socket or rate-limit should not cost a whole manual rerun.
@@ -1255,11 +1366,7 @@ def run_agent(agent, cfg):
             sys.stderr.write("  [%s] answer does not match schema (%s) - retrying...\n"
                              % (agent["name"], schema_error))
             sys.stderr.flush()
-            retry_agent = dict(agent)
-            retry_agent["session_id"] = res.get("session_id") or agent.get("session_id")
-            res = _invoke(prompt_override=_schema_retry_prompt(
-                res.get("verdict") or "", schema_error, schema),
-                agent_override=retry_agent)
+            res = _repair(res, schema_error)
             res["schema_retry"] = True
             _record_attempt(res)
             obj, schema_error = (None, None)
@@ -1277,11 +1384,7 @@ def run_agent(agent, cfg):
         sys.stderr.write("  [%s] invalid ledger (%s) - retrying with schema...\n"
                          % (agent["name"], validation_error))
         sys.stderr.flush()
-        retry_agent = dict(agent)
-        retry_agent["session_id"] = res.get("session_id") or agent.get("session_id")
-        retry_prompt = _ledger_retry_prompt(res.get("verdict") or "",
-                                            validation_error, expected_ledger)
-        res = _invoke(prompt_override=retry_prompt, agent_override=retry_agent)
+        res = _repair(res, validation_error)
         res["ledger_retry"] = True
         if res.get("ok"):
             res["ledger_validation_error"] = _validate_ledger_block(
@@ -1536,7 +1639,7 @@ def _scope_refs(root, scope):
     return refs
 
 
-def _fingerprint(cfg, root, snapshot):
+def _review_snapshot(cfg, root, snapshot):
     """Ignore the respondent's bookkeeping only when comparing across calls."""
     project = os.path.realpath(cfg["project_dir"])
     raw = os.path.realpath(cfg["raw_dir"])
@@ -1545,7 +1648,12 @@ def _fingerprint(cfg, root, snapshot):
     if len(parts) == 3 and parts[0] == "reviews" and parts[2] == ".raw":
         for name in ("state.json", "findings.json"):
             entries.pop(os.path.relpath(os.path.join(os.path.dirname(raw), name), root), None)
-    data = dict(snapshot, entries=entries, root=root, project=project, scope=cfg.get("scope"))
+    return dict(snapshot, entries={p: list(v) for p, v in entries.items()},
+                root=root, project=project, scope=cfg.get("scope"))
+
+
+def _fingerprint(cfg, root, snapshot):
+    data = _review_snapshot(cfg, root, snapshot)
     return "sha256:" + hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
@@ -1668,12 +1776,35 @@ def main():
         print(json.dumps({"ok": False, "error": "expected unique agent names without paths and integer round"}))
         return 1
 
+    review = None
+    if "diff_review" in cfg:
+        import diff_review
+        try:
+            snapshot = _review_snapshot(cfg, guard_before["git_root"], guard_before["before"])
+            if len(agents) != 1:
+                raise ValueError("diff_review requires one judge")
+            review = diff_review.Review(cfg, agents[0], snapshot, _full_prompt)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            print(json.dumps({"ok": False, "error": "invalid diff review: %s" % exc, "results": []}))
+            return 1
+
     sys.stderr.write("Running round %s with %d agent(s) in parallel...\n"
                      % (cfg.get("round", "?"), len(agents)))
     sys.stderr.flush()
 
-    with ThreadPoolExecutor(max_workers=len(agents)) as pool:
-        results = list(pool.map(lambda a: run_agent(a, cfg), agents))
+    if review:
+        result = run_agent(review.agent, cfg, review.prompt)
+        if review.info["phase"] == "update" and result.get("session_id") != review.agent["session_id"]:
+            result.update(ok=False, error="judge session changed during update, restart full review")
+        try:
+            if review.artifact.read_bytes() != review.patch.encode():
+                result.update(ok=False, error="review artifact changed during review")
+        except OSError:
+            result.update(ok=False, error="review artifact unavailable after review")
+        results = [result]
+    else:
+        with ThreadPoolExecutor(max_workers=len(agents)) as pool:
+            results = list(pool.map(lambda a: run_agent(a, cfg), agents))
 
     git_guard = git_guard_after(cfg, guard_before)
 
@@ -1684,6 +1815,8 @@ def main():
         "git_guard": git_guard,
         "results": results,
     }
+    if review:
+        out["diff_review"] = review.finish(result, out["ok"])
     print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0 if out["ok"] else 1
 

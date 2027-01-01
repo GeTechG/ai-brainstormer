@@ -60,17 +60,22 @@ that changes the work. Inform the user between rounds about substantive progress
 ## Every round
 
 1. Use [prompt templates](references/prompt-templates.md) for the shared rules
-   and relevant turn. For each active agent write `.raw/round-N-<name>.prompt.md`
-   and list it in `.raw/round-N.config.json` with its explicit `ledger`.
+   and relevant turn. Save shared rules once as `.raw/shared.md` and set
+   `prefix_file` to that path. Put only the turn body in `prompt_file`.
+   Reuse one file for identical briefs. List active agents and explicit
+   `ledger` values in `.raw/round-N.config.json`.
    New sessions use `session_id: null`. Resume each agent by its own id unless
-   the procedure requires a fresh perspective.
+   the procedure requires a fresh perspective. Keep model, effort, project
+   and tools stable. For large Codex searches use `tool_output_token_limit: 4000`
+   unless the user has set a different limit.
 2. Run `python3 <skill-dir>/scripts/run_round.py --config /abs/.raw/round-N.config.json`.
    Check `git_guard` first. Stop on mutation and report changed paths.
    Investigate failed results before using any verdict. An unavailable guard
    or missing participant is a limitation to disclose.
 3. Save each complete verdict verbatim in `sessions/<agent>/round-N.md`.
    In `log.md`, record each participant's CLI, `model`, `model_source`,
-   duration, cost or tokens, prompt hash/size, attempts and status. Save model
+   duration, cost, tokens and cache share when available, prompt hash/size,
+   attempts and status. Save model
    attribution with the round, session ids and ledger changes in `state.json`.
    Retain the original launch settings for resume.
 4. Answer questions from available evidence first. Relay only blocking
@@ -81,7 +86,7 @@ Research exchanges only the claims and locators specified in its procedure.
 In debates paste permitted counterpart text verbatim under neutral labels.
 Send full text on first presentation, for fresh readers, at final checks
 or if context is uncertain.
-Otherwise you may send just changed section-id blocks and the full status,
+Otherwise send just changed section-id blocks and the full status,
 labelled with the base round per `last_seen_round[reader][author]`. When a
 participant emits a delta, save `round-N.delta.md` and reconstruct the full
 text by replacing sections by id. Advance the reader's base only on success.

@@ -22,13 +22,16 @@ Only the respondent can edit the project.
   No review run is needed to change the setting.
 - **Whole-project audit** → [specialists](references/full-codebase-mode.md).
   All source is in scope. Each specialist owns a slice.
-- **Critical contracts, migrations, security-sensitive or vendored patches,
-  clean-context or diff-only requests** → [frozen diff](references/frozen-diff-mode.md).
+- **Explicit clean-context or strictly diff-only requests** →
+  [frozen diff](references/frozen-diff-mode.md).
   Use one fresh judge per chunk per round.
-- **Standard diff** → one judge in a fresh session, resumed on later rounds.
+- **Other diffs** → [incremental review](references/incremental-review.md).
+  Start with a full patch, resume for fixes, then independently check the
+  complete final patch. For critical contracts, migrations, security-sensitive
+  or vendored changes keep full passes blind. Only intermediate checks see replies.
 
-Never send the same diff or chunk to multiple judges, even in separate
-configs. Switch providers only if the selected judge is unavailable.
+Use one judge per diff or chunk per round, including across configs.
+Switch providers only if the selected judge is unavailable.
 Use the shared rules below for every review. Apply the selected mode's
 overrides for inputs, sessions and closure.
 
@@ -73,7 +76,7 @@ Keep the frozen-diff judge blind. Never infer approval from a saved brainstorm.
   "slug":"fix-redirect","scope_summary":"Uncommitted redirect changes",
   "scope":{"mode":"uncommitted","base":null,"branch":null,"paths":[],
     "diff_cmd":"git diff HEAD","new_files_cmd":"git ls-files --others --exclude-standard"},
-  "status":"round-1","round":1,"max_rounds":4,"stop_threshold":"important",
+  "status":"round-1","round":1,"max_rounds":10,"stop_threshold":"important",
   "focus":null,
   "dimensions":["correctness","edge-cases","security","conventions","simplicity",
                 "tests","architecture","performance","prod-readiness","docs"],
@@ -83,32 +86,38 @@ Keep the frozen-diff judge blind. Never infer approval from a saved brainstorm.
 
 ## Review loop
 
-1. Build the [judge prompt](references/review-prompts.md) for this turn. Use
-   the recorded scope every time. Standard judges read the current tree.
-   In live reviews pass the user's focus and constraints without your preferred
-   conclusion. Only resumed standard and specialist judges receive their
-   prior outstanding ids, responses and answers.
-2. Write `.raw/round-N-<name>.prompt.md` and `.raw/round-N.config.json`.
+1. Use the recorded scope every time. For incremental review freeze the
+   complete current patch locally and follow the [phase configs](references/incremental-review.md).
+   Only an update in the same session receives finding replies. Keep
+   independent final checks free of history and respondent conclusions.
+2. Write `.raw/round-N.config.json` with top-level `diff_review` for incremental
+   rounds, agent `frozen_diff_file` for strictly frozen rounds, or
+   [specialist prompts](references/review-prompts.md) for audits. For large Codex
+   searches use `tool_output_token_limit: 4000` unless the user configured
+   another limit.
    Copy `scope` into each config. Pin `expected_fingerprint` when continuing
    on the same snapshot. Each judge requires `read_only: true` and the
    absolute `output_schema`.
-   Set `required_ids` to the judge's outstanding ids on resumed rounds.
+   The runner derives required ids on incremental updates. Set
+   `required_ids` explicitly for resumed specialists.
    Run `python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --config /abs/.raw/round-N.config.json`.
 3. Check `git_guard` and success per result before accepting verdicts.
    Stop on mutation or a missing snapshot. Save `git_guard.fingerprint`
-   with each result in state, along with each `session_id`
-   (except frozen diff), round, usage, `model` and `model_source`. Keep these model
+   with each result in state, along with the `diff_review` result when present,
+   each resumable `session_id`, round, per-attempt tokens, cache share, cost when
+   reported, `model` and `model_source`. Keep these model
    fields with the round result and retain the original launch settings for
    resume. Read the judge's verdict from `structured`. A failed call,
    `INCOMPLETE`, or missing coverage cannot clear the review. Recover the
-   specific missing input or stop with the gap recorded. A concrete clean
-   review needs no extra round just to produce criticism.
+   specific missing input or stop with the gap recorded. A clean update
+   (`diff_review.status: FINAL_REQUIRED`) requires an independent full pass.
 4. Merge findings by stable id, keeping prior evidence and responses.
    A diff issue blocks only if introduced and `blocker` or `important`.
    Nits and `pre_existing: true` are advisory. Check severity changes and
    reclassification against the code. Acknowledgement, silence or your own
-   reply cannot close a material finding. Require judge-confirmed `resolved`
-   or `rebutted` with specific evidence. Frozen diffs have separate closure rules.
+   reply cannot close a material finding. Within a session require judge-confirmed
+   `resolved` or `rebutted` with specific evidence. Across fresh sessions
+   [reconcile by cause](references/frozen-diff-mode.md#closure-across-fresh-sessions).
 5. For each open material issue, trace the cited path, trigger, consequence
    and existing safeguards. Rebut incorrect findings with concrete evidence.
    For confirmed issues [identify the cause](#fix-the-cause) and apply
@@ -121,7 +130,8 @@ Keep the frozen-diff judge blind. Never infer approval from a saved brainstorm.
    the reviewed branch when authorized so the diff includes them. Otherwise
    include the separate working-tree fix diff explicitly. Never stage
    unrelated files or push. Repeat on the updated scope while a specific
-   check can change the result. Respect `max_rounds` (default 4). At the cap
+   check can change the result. Respect `max_rounds` (default 10) and reserve
+   the last round for a fresh full check of the final diff. At the cap
    distinguish unverified fixes from judge-confirmed resolutions.
 
 ## Fix the cause
@@ -168,7 +178,8 @@ Post progress between rounds. Report-only means no project edits. Give the
 report in chat unless the user requests a file. Write any requested report
 outside the temporary directory after the final snapshot check.
 
-Recheck the fingerprint before declaring clean. Require a successful current
+Recheck the fingerprint before declaring clean. For incremental reviews
+require `diff_review.status: CLEAN` on a full pass. Require a successful current
 `CLEAN` from every required judge on the same snapshot and no open material
 finding or unresolved coverage gap, including any required plan checks.
 Only then remove this run's `reviews/<slug>/` and the empty parent, unless

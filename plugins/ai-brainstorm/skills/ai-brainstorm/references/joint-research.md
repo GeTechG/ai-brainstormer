@@ -16,7 +16,8 @@ replications instead. For example, when deciding whether to replace a cache,
 one researcher measures the actual requirements from the repo and another
 checks version-specific guarantees in upstream documentation.
 
-Run fresh sessions in parallel. Prepend the [shared block](prompt-templates.md).
+Run fresh sessions in parallel. Use the [shared block](prompt-templates.md)
+as `prefix_file`. Keep the common brief identical across researchers.
 
 ```text
 {BRIEF}
@@ -45,7 +46,7 @@ or confidence scores. Resume the verifier's own session. Skip this pass
 if no decisive claim needs checking or the user requested a single pass.
 
 ```text
-{BRIEF}
+{TOPIC_REMINDER_AND_CHANGES}
 <claims>
 {CLAIMS_AND_LOCATORS}
 </claims>

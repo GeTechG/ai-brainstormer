@@ -12,8 +12,11 @@ scope, commands and judge settings. Record `mode: "frozen-diff"` alongside
    Exclude runtime files and secrets. Include any separate fix diffs.
    Check against the file inventory. Flag missing or binary-only coverage.
    Split oversized diffs by related files with distinct chunk names.
-2. Use the [frozen diff input](review-prompts.md). Run one config per
-   chunk with one agent. Always `session_id: null`, `required_ids: []`.
+2. Set the agent's `frozen_diff_file` to the absolute artifact path.
+   Omit `prompt_file` and `prefix_file`. The runner puts the stable
+   [instructions](review-prompts.md) before the verbatim UTF-8 diff.
+   Run one config per chunk with one agent. Always `session_id: null`,
+   `required_ids: []`, `read_only: true` and the findings `output_schema`.
    Never pass previous findings, respondent reasoning, history or focus.
    The judge may inspect surrounding code but reviews the frozen artifact.
 3. Check each result and the guard. In the merged record namespace local

@@ -12,8 +12,9 @@ authorize edits.
    ids or assign stable ids such as `P1`. Record the plan path, content hash
    and approved sections in `scope`. Recheck them on resume and before
    cleanup. Exclude draft alternatives, open decisions and deferred phases.
-2. For standard or specialist review include only relevant requirements
-   before the decision block. Keep private discussion, source paths under
+2. For standard incremental review include only relevant requirements in
+   `brief_file`. For specialists include them with the scope in the turn body.
+   Keep private discussion, source paths under
    `brainstorms/` and your own assessment out of the prompt.
 
 ```text
@@ -28,7 +29,7 @@ as a finding with its id and the nearest affected integration point.
 ```
 
 3. Independently check the mapping against the actual reviewed revision.
-   For frozen diffs do this yourself **after** the blind review. Keep
+   For all blind passes do this yourself **after** the blind review. Keep
    requirements and your trace out of the judge's prompt. If limited to the
    diff, mark missing context unverified. A silent judge proves nothing
    about a requirement it never saw.

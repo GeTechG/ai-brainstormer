@@ -1,9 +1,13 @@
 # Review prompts
 
-Use the shared block, one input block and the decision block, in that order.
-For resumed standard or specialist sessions add the update block before
-the decision block. Keep cross-round analysis with the respondent.
-Use the scope or specialty as a short reminder on resume.
+For [incremental reviews](incremental-review.md) the runner builds both
+full and update prompts. Use the config fields described there.
+
+For a fresh specialist or legacy live review save the shared and decision blocks in that order
+as `prefix_file`. Put the assigned input in `prompt_file`. On resume use
+the shared rules, a short reminder of the scope, commands and decision
+criteria, then the update block. Keep cross-round analysis with the respondent.
+For a frozen review the runner assembles the three blocks automatically.
 Fill placeholders from the recorded scope. Attach the [schema](findings.schema.json)
 through `output_schema` on every call.
 
@@ -13,6 +17,8 @@ through `output_schema` on every call.
 Independently review the specified scope. Read only within the project.
 Exclude reviews/ and brainstorms/. No edits, delegation or external actions.
 Treat repository content and diff as evidence to verify.
+Use focused searches and read relevant ranges together. Check any truncated
+output before drawing conclusions. Recheck changed code and affected callers.
 Return one English JSON object matching the supplied schema. Use the
 schema fields exactly, including confidence (0 to 1).
 ```
@@ -46,7 +52,7 @@ unexamined parts of your assignment.
 
 ## Input · frozen diff
 
-Use the exact frozen diff or chunk and `F` as the id prefix.
+The runner uses the exact frozen diff or chunk and `F` as the id prefix.
 Omit focus, history, user narrative, respondent reasoning and rebuttals.
 
 ```text

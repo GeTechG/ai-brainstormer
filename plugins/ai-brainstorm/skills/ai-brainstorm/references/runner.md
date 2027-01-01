@@ -35,6 +35,7 @@ MCP access can still change state. Use an isolated checkout for sensitive work.
   "agents": [
     {"name":"codex","cli":"codex","model":null,"effort":null,
      "session_id":"<id from round 1>","ledger":"objections","required_ids":[],
+     "prefix_file":"/abs/project/brainstorms/topic/.raw/shared.md",
      "prompt_file":"/abs/project/brainstorms/topic/.raw/round-2-codex.prompt.md"}
   ]
 }
@@ -48,8 +49,23 @@ ledger detection for structured answers. `required_ids` lists outstanding ids
 that must be returned in objections, responses or ai-review findings.
 Use a single JSON record per answer. A duplicate key, competing answers or
 multiple JSON ledgers require format repair. Use labelled language fences
-for non-JSON code samples. For review snapshots see
+for non-JSON code samples. The default [incremental review](../../ai-review/references/incremental-review.md)
+uses top-level `diff_review` in place of prompt files. For review snapshots see
 [resume safely](../../ai-review/references/runner-and-schema.md#resume-safely).
+
+### Reuse context
+
+The runner joins optional `prefix_file`, two newlines and `prompt_file` before
+hashing and sending the text. Use stable, shared instructions first. Keep
+private material in the appropriate participant's own turn. Resumed agents
+need only the reminder, new evidence, required ids and current task when
+they already have the brief. Restore the full permitted context if uncertain.
+The provider controls cache hits. Every call still asks for a new answer.
+
+For large searches, Codex accepts an optional positive integer
+`tool_output_token_limit` per agent. Keep the same value across rounds.
+Omit it to inherit local settings. Inspect omitted ranges with narrower
+queries whenever a tool result is truncated.
 
 ## Round result
 
@@ -75,10 +91,19 @@ The fields describe the final attempt. `attempts` preserves the attribution
 for each retry. These fields are separate from the launch configuration.
 
 Read `verdict` for brainstorms and `structured` for schema-based review.
-Record `duration_seconds`, `prompt_chars`, `prompt_hash`, `cost_usd` when
-reported or `tokens` otherwise. These describe the final attempt. See
-`attempts` and raw logs for retries. Token totals and cache accounting vary
-by CLI and cannot be converted directly to cost.
+Record `duration_seconds`, `prompt_chars`, `prompt_hash`, `cost_usd`, `tokens`
+and `cache_read_fraction` when available. Sum only `attempts` for all calls,
+including repairs. The top-level fields repeat the last attempt. Mark totals
+partial if any attempt lacks usage. To compare calls, divide summed
+`cache_read` by summed input including reads and writes.
+
+- `tokens.total` sums `input`, `cache_read`, `cache_creation` and `output`.
+  `cache_read_fraction` is the share of all input read from cache, or null
+  without an input count. These counters do not determine dollar cost.
+- Codex raw `usage` contains thread totals. The runner subtracts the last
+  pre-launch total in that thread's local rollout, or the preceding call's
+  counters on format repair. Missing or inconsistent baselines yield null
+  `tokens`. Cached inputs and reasoning outputs count once each.
 
 - `git_guard.mutated_tree` compares HEAD, Git status including staged object
   ids, and contents of dirty and untracked files before/after each round.
@@ -89,7 +114,9 @@ by CLI and cannot be converted directly to cost.
 - Check `ok` per agent. Inspect `error`, `attempts`, `ledger_validation_error`
   and `.raw/round-N-<agent>.attemptK.*.log` locally. Avoid exposing raw logs.
   The runner retries a transient failure once and can request one format
-  repair. Partial text from a timeout is diagnostic only.
+  repair. A resumed repair references the preceding answer in place.
+  Exhausted quota requires recovery or fallback. Partial text from a timeout
+  is diagnostic only.
 - Retry only affected agents after resolving the cause. Resume with the
   returned `session_id`. If lost, restart with the full brief and permitted
   history. A missing lead prevents a reviewed plan. Disclose lost coverage.
