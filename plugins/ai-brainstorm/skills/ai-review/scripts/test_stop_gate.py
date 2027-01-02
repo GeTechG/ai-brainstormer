@@ -59,6 +59,23 @@ class Fingerprint(unittest.TestCase):
 
 
 class HookState(unittest.TestCase):
+    def test_explicit_decision_yields_without_blocking_stop_or_launching_judge(self):
+        import review_work as rw
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(["git", "init", "-q", root], check=True)
+            _, path, _ = sg._repo(root)
+            sg._save(path, {"enabled": True, "cli": "claude"})
+            state = rw.initial()
+            state.update(total=20, policy=rw.DEFAULTS, key="test", max_rounds=10)
+            rw.location(root, "task").write_text(json.dumps(state))
+            buf = io.StringIO()
+            with patch.object(sg, "run_judge") as judge, redirect_stdout(buf):
+                sg.hook(dict(host="codex", cwd=root, work_id="task"))
+            judge.assert_not_called()
+            self.assertIn("decide", json.loads(buf.getvalue())["systemMessage"])
+            self.assertNotIn("decision", json.loads(buf.getvalue()))
+            self.assertIsNone(rw.stop_reason(root, "other"))
+
     def test_block_delivers_fix_guidance_to_respondent_on_each_host(self):
         issue = "job.py:8 - two terminal events notify twice"
         verdict = {"ok": True, "verdict": "BLOCK: duplicate notification\n" + issue}

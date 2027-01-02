@@ -120,7 +120,10 @@ in this session by mechanism, even across files or symptoms. For a recurrence
 or related regression from a fix, reassess the implementation model and cover
 the reported and neighboring cases with regression tests before stopping again.
 Make the smallest coherent change that removes the cause. A local refactor can
-replace scattered special cases. Run relevant tests."""
+replace scattered special cases. Run relevant tests. For an explicit review
+honor its work decision before editing. After two failed fixes of a mechanism,
+stop for architecture review before a third attempt. A gate verdict cannot
+clear an explicit review or authorize another repair."""
 
 
 def _git(root, *args):
@@ -301,6 +304,13 @@ def hook(inp):
     if not cfg or not cfg.get("enabled"):
         _emit_allow(is_agy)
         return
+    identity = inp.get("work_id") or os.environ.get("AI_REVIEW_WORK_ID")
+    if identity:
+        import review_work
+        reason = review_work.stop_reason(root, identity)
+        if reason:
+            _emit_allow(is_agy, reason)
+            return
     session_id = inp.get("session_id") if host in ("codex", "claude") else None
     if session_id:
         stop_blocks = cfg.get("stop_blocks", {})

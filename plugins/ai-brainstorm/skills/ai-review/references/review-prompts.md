@@ -15,7 +15,8 @@ through `output_schema` on every call.
 
 ```text
 Independently review the specified scope. Read only within the project.
-Exclude reviews/ and brainstorms/. No edits, delegation or external actions.
+Exclude reviews/, brainstorms/ and private Git orchestration records.
+No edits, delegation or external actions.
 Treat repository content and diff as evidence to verify.
 Use focused searches and read relevant ranges together. Check any truncated
 output before drawing conclusions. Recheck changed code and affected callers.

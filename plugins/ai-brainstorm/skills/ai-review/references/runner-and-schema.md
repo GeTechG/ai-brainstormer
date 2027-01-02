@@ -15,12 +15,13 @@ A separate CLI alone does not establish model diversity.
 
 ## Config
 
-Use absolute paths. Include `scope` in every review config. For default
+Use absolute paths. Include `scope`, `expected_fingerprint` and
+[work history fields](work-history.md) in every review launch. For default
 diff reviews use the [incremental configs](incremental-review.md) and their
 closure rules. The runner
 accepts one judge per diff or chunk. Only `scope.mode: "full-codebase"`
 allows multiple specialists. Start each with `session_id: null` and
-`required_ids: []`. This legacy example resumes a live judge.
+`required_ids: []`. This legacy example resumes a live judge. Add any required `work.responses`.
 
 ```json
 {
@@ -30,6 +31,8 @@ allows multiple specialists. Start each with `session_id: null` and
     "diff_cmd":"git diff HEAD","new_files_cmd":"git ls-files --others --exclude-standard"},
   "timeout_seconds":1800,
   "round":2,
+  "work":{"id":"delivery-7a41","cycle":"first","after":1},
+  "expected_fingerprint":"sha256:...",
   "agents":[
     {"name":"codex","cli":"codex","model":null,"effort":null,
      "session_id":"<saved-id>","read_only":true,"required_ids":["F1"],

@@ -130,6 +130,10 @@ class Review:
         self.binding = {key: agent.get(key) for key in
                         ("name", "cli", "model", "effort", "tool_output_token_limit")}
         self.binding.update(schema=digest(schema), brief=digest(brief.encode()))
+        self.binding["work"] = digest(json.dumps(cfg["work"]["id"]).encode())
+        self.binding["part"] = cfg["work"].get("part", "main")
+        self.binding["cycle"] = cfg["work"]["cycle"]
+        self.after = cfg["work"]["after"]
         self.snapshot = snapshot
         self.agent = dict(agent, session_id=None, required_ids=[])
         self.info = dict(phase=phase, full_bytes=len(self.patch.encode()),
@@ -163,7 +167,8 @@ class Review:
         if digest(data) != options.get("checkpoint"):
             raise ValueError("checkpoint mismatch")
         saved = json.loads(data)
-        if (not agent.get("session_id") or saved["session_id"] != agent["session_id"]
+        if (not isinstance(saved, dict) or saved.get("total") != self.after or not agent.get("session_id")
+                or saved["session_id"] != agent["session_id"]
                 or self.binding != saved["binding"]):
             raise ValueError("session or judge settings changed")
         allowed = options.get("fix_paths", [])
@@ -203,7 +208,7 @@ class Review:
         elif verdict == "CHANGES_REQUESTED" and result.get("session_id"):
             ids = [f["id"] for f in result["structured"]["findings"]
                    if f["status"] == "open" and not f["pre_existing"] and f["severity"] != "nit"]
-            record = dict(snapshot=self.snapshot, binding=self.binding, patch=self.patch,
+            record = dict(total=self.after + 1, snapshot=self.snapshot, binding=self.binding, patch=self.patch,
                           session_id=result["session_id"], ids=ids)
         else:
             record = {}

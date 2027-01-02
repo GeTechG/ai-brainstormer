@@ -6,6 +6,11 @@ history. Explicit requests for a clean session on every turn use
 [frozen-only review](frozen-diff-mode.md). Whole-project audits and the
 automatic stop gate have separate procedures.
 
+Follow [work history](work-history.md) for all launches and retries.
+Keep the work id on a fallback. A retry of an unfinished part retains
+the original round and before-count. A new accepted round uses the
+returned total as `work.after`. Declare all chunks before the first call.
+
 ## Prepare each version
 
 1. Record the original `scope` and resolved refs as in
@@ -41,6 +46,7 @@ automatic stop gate have separate procedures.
   "scope": {"mode":"uncommitted","paths":[]},
   "expected_fingerprint": "sha256:...",
   "round": 1,
+  "work":{"id":"delivery-7a41","cycle":"first","after":0},
   "diff_review": {"phase":"initial","file":"/abs/project/reviews/example/.raw/round-1.diff"},
   "agents": [{
     "name":"judge","cli":"codex","model":null,"effort":null,
@@ -56,7 +62,9 @@ A clean initial full review already provides independent coverage.
 
 ## After fixes or rebuttals
 
-Batch related fixes and run the relevant checks. Update the round number,
+Classify material findings and honor the returned action before edits.
+Batch related fixes and run the relevant checks. Supply `work.responses`
+by cause in addition to the session replies by finding id. Update the round number,
 fingerprint, agent session id and `diff_review` in the config. Preserve any
 standard brief. List exact repository-relative paths of intentional edits
 including both sides of renames. Supply one concise response per outstanding
@@ -100,7 +108,7 @@ A judge's `structured.verdict` describes only what that call inspected.
 - `FINAL_REQUIRED` means the update passed. Keep the exact artifact,
   stable brief if any and fingerprint. Increment the round, set
   `phase: "final"`, clear `session_id` and remove `checkpoint`, `fix_paths`,
-  `required_ids` and `replies`. Run the full review in a fresh session.
+  `required_ids`, `replies` and submitted `work.responses`. Run the full review in a fresh session.
   Never send history to this judge. Compare the returned artifact hash.
 - Only a successful full `CLEAN` can clear a chunk. Reconcile all previous
   issues against the code, tests and fresh result by failure mechanism.

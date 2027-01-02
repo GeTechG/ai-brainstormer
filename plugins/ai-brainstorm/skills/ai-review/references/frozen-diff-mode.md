@@ -4,6 +4,11 @@ Use the shared [review loop](../SKILL.md) with one judge. Keep the original
 scope, commands and judge settings. Record `mode: "frozen-diff"` alongside
 `scope` in state. Start a fresh session for each chunk in each round.
 
+Follow [work history](work-history.md) including the pin, stable id,
+part manifest and classification before edits. Keep private responses
+in `work.responses` in runner config only. Fresh sessions never receive
+those records. Finish all parts on one pin before acting on findings.
+
 ## Freeze and review
 
 1. Save the exact scoped diff to `.raw/round-N.diff`. For uncommitted or

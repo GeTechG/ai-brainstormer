@@ -54,6 +54,17 @@ If the user requests comparison to a plan or the task has a known approved
 plan, [trace its requirements](references/plan-trace.md) alongside the review.
 Keep the frozen-diff judge blind. Never infer approval from a saved brainstorm.
 
+## Work identity and limits
+
+For **every explicit review** follow [work history and repair decisions](references/work-history.md).
+Recover the stable project-supplied `work.id` across cycles, directories,
+sessions, merges and reopenings. If new, assign an opaque id once and
+return it for the caller to retain. Resolve ambiguous identity or migrate
+legacy records before starting. Never use a fresh id to reset the budget.
+Check `--work status` before launch, resume and edits. Keep the journal,
+responses and decisions private to the respondent. Stop gate checks are
+separate and cannot clear this review.
+
 ## Setup
 
 1. Choose a different family when available. Claude host → Codex, Codex →
@@ -77,6 +88,7 @@ Keep the frozen-diff judge blind. Never infer approval from a saved brainstorm.
   "scope":{"mode":"uncommitted","base":null,"branch":null,"paths":[],
     "diff_cmd":"git diff HEAD","new_files_cmd":"git ls-files --others --exclude-standard"},
   "status":"round-1","round":1,"max_rounds":10,"stop_threshold":"important",
+  "work":{"id":"delivery-7a41","cycle":"first","after":0},
   "focus":null,
   "dimensions":["correctness","edge-cases","security","conventions","simplicity",
                 "tests","architecture","performance","prod-readiness","docs"],
@@ -95,13 +107,16 @@ Keep the frozen-diff judge blind. Never infer approval from a saved brainstorm.
    [specialist prompts](references/review-prompts.md) for audits. For large Codex
    searches use `tool_output_token_limit: 4000` unless the user configured
    another limit.
-   Copy `scope` into each config. Pin `expected_fingerprint` when continuing
-   on the same snapshot. Each judge requires `read_only: true` and the
-   absolute `output_schema`.
+   Copy `scope`, `work` and `max_rounds` into each config. Pin
+   `expected_fingerprint` before every launch. Set `work.after` to the
+   pre-round total and declare all chunks or batches in `work.parts`.
+   Each judge requires `read_only: true` and the absolute `output_schema`.
    The runner derives required ids on incremental updates. Set
    `required_ids` explicitly for resumed specialists.
    Run `python3 <skill-dir>/../ai-brainstorm/scripts/run_round.py --config /abs/.raw/round-N.config.json`.
-3. Check `git_guard` and success per result before accepting verdicts.
+3. Check `git_guard`, success per result and `work.action` before accepting
+   verdicts. Save the returned work total and action in state. Resume the
+   same incomplete round after a failed attempt.
    Stop on mutation or a missing snapshot. Save `git_guard.fingerprint`
    with each result in state, along with the `diff_review` result when present,
    each resumable `session_id`, round, per-attempt tokens, cache share, cost when
@@ -118,10 +133,16 @@ Keep the frozen-diff judge blind. Never infer approval from a saved brainstorm.
    reply cannot close a material finding. Within a session require judge-confirmed
    `resolved` or `rebutted` with specific evidence. Across fresh sessions
    [reconcile by cause](references/frozen-diff-mode.md#closure-across-fresh-sessions).
-5. For each open material issue, trace the cited path, trigger, consequence
+5. Before editing, map every pending observation with `--work classify`.
+   Follow [the returned action](references/work-history.md#runner-operations).
+   On `decide`, pause edits and launches. For report-only requests,
+   report the pause and stop. Otherwise obtain an architecture decision
+   through the authorized project advisor or return the structured request
+   to the user. Never silently initiate paid advice.
+   For each open material issue, trace the cited path, trigger, consequence
    and existing safeguards. Rebut incorrect findings with concrete evidence.
    For confirmed issues [identify the cause](#fix-the-cause) and apply
-   authorized fixes.
+   authorized fixes. Supply `work.responses` on the next launch.
    Record `response` with `action` (`fixed`, `rebutted` or `deferred`),
    `evidence` and `note`. Relay blocking judge questions only if the answer
    cannot be established locally. Do not edit or commit on a report-only
@@ -135,6 +156,13 @@ Keep the frozen-diff judge blind. Never infer approval from a saved brainstorm.
    distinguish unverified fixes from judge-confirmed resolutions.
 
 ## Fix the cause
+
+Two failed fixes of one mechanism require architecture review before
+a third attempt. Re-escalate when a reviewed mechanism persists. At 10
+unfinished rounds require reconsideration, at 20 require a separate
+justified decision for each further trial (configurable). A required
+independent final pass remains available within user and local limits.
+Respect stricter limits. Do not equate an advisor decision with a verdict.
 
 Before editing, identify the invariant (what must always hold), how the
 code violates it and which component should enforce it. Compare the failure
@@ -167,8 +195,9 @@ If required coverage is unavailable, report the gap and keep it open.
 
 ## Finish and cleanup
 
-Report scope and outcome, confirmed findings and fixes with test results,
-accepted rebuttals, open issues, coverage gaps, fallback and round count.
+Report work id, cycle and cumulative rounds, scope and outcome, confirmed
+findings and fixes with test results, accepted rebuttals, open issues,
+coverage gaps and fallback.
 Name the CLI and model for each judge that returned a verdict. Include them
 wherever you record that `ai-review` ran, including any project notes,
 commit messages or PR descriptions you are already writing. If the judge or
@@ -182,6 +211,10 @@ Recheck the fingerprint before declaring clean. For incremental reviews
 require `diff_review.status: CLEAN` on a full pass. Require a successful current
 `CLEAN` from every required judge on the same snapshot and no open material
 finding or unresolved coverage gap, including any required plan checks.
+Submit the [closure evidence](references/work-history.md#closure-and-merge-queue)
+with `--work close` and require `CLOSED` on that pin. Hand off immediately
+regardless of the number of rounds. Keep independent old defects out of
+scope. Recheck a changed diff under the same id.
 Only then remove this run's `reviews/<slug>/` and the empty parent, unless
 asked to retain it. Preserve unrelated files. On interruption, error, missing
 checks or open material findings, keep the directory with the stop reason and

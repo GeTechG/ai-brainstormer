@@ -50,7 +50,9 @@ that must be returned in objections, responses or ai-review findings.
 Use a single JSON record per answer. A duplicate key, competing answers or
 multiple JSON ledgers require format repair. Use labelled language fences
 for non-JSON code samples. The default [incremental review](../../ai-review/references/incremental-review.md)
-uses top-level `diff_review` in place of prompt files. For review snapshots see
+uses top-level `diff_review` in place of prompt files. Scoped reviews require
+a pinned fingerprint, [work identity and budget](../../ai-review/references/work-history.md),
+a read-only judge and the findings schema. For review snapshots see
 [resume safely](../../ai-review/references/runner-and-schema.md#resume-safely).
 
 ### Reuse context
@@ -112,7 +114,7 @@ partial if any attempt lacks usage. To compare calls, divide summed
   A change fails the round. Inspect listed paths without reverting user edits.
   `available: false` means there was no successful comparison.
 - Check `ok` per agent. Inspect `error`, `attempts`, `ledger_validation_error`
-  and `.raw/round-N-<agent>.attemptK.*.log` locally. Avoid exposing raw logs.
+  and `attempts[].log_files` locally. Each invocation and attempt has unique paths. Avoid exposing raw logs.
   The runner retries a transient failure once and can request one format
   repair. A resumed repair references the preceding answer in place.
   Exhausted quota requires recovery or fallback. Partial text from a timeout

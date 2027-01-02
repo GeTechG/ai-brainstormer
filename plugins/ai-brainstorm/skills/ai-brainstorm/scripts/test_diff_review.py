@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import run_round as rr
+import review_work as rw
 from diff_review import version_delta
 
 
@@ -40,6 +41,7 @@ class ReviewCycle(unittest.TestCase):
         self.agent = dict(name="judge", cli="claude", read_only=True, output_schema=str(SCHEMA))
         self.options = dict(phase="initial")
         self.cfg = dict(project_dir=temp.name, raw_dir=str(self.raw), round=1,
+                        work=dict(id="task", cycle="first", after=0),
                         scope=dict(mode="uncommitted"), agents=[self.agent], diff_review=self.options)
 
     def git(self, *args):
@@ -67,7 +69,18 @@ class ReviewCycle(unittest.TestCase):
         self.calls = [c.args for c in run.call_args_list]
         if self.calls:
             self.cmd, _, self.sent, _ = self.calls[0]
-        self.cfg["round"] += 1
+        if result["ok"] and status != "gap":
+            self.cfg["round"] += 1
+            work = self.cfg["work"]
+            work["after"] = result["work"]["total"]
+            work.pop("responses", None)
+            if status == "open":
+                cause = dict(invariant="correct body", owner="writer", mechanism="bad first line")
+                mapping = {i: cause for i in result["work"]["pending"]}
+                classified = rw.run(self.cfg, rr.git_guard_before(self.cfg), None, "classify", mapping)
+                self.assertTrue(classified["ok"], classified)
+                work["responses"] = {rw.cause_key(cause):
+                                     dict(action="fixed", evidence="replaced first line")}
         return result
 
     def freeze(self, *args):
@@ -115,6 +128,22 @@ class ReviewCycle(unittest.TestCase):
         self.assertNotIn("Private fix evidence", self.sent)
         self.assertNotIn("--resume", self.cmd)
 
+    def test_threshold_does_not_skip_or_block_independent_final(self):
+        self.cfg["work"]["policy"] = dict(review_at=2, block_at=3)
+        self.start()
+        self.assertEqual(self.invoke("resolved")["work"]["action"], "FINAL_REQUIRED")
+        self.options.clear()
+        self.options.update(phase="final")
+        self.agent.pop("session_id")
+        self.freeze()
+        final = self.invoke("clean", sid="two", repin=False)
+        self.assertEqual(final["work"]["total"], 3)
+        self.assertEqual(final["work"]["action"], "CLEAN")
+        self.assertNotIn("correct body", self.sent)
+        self.assertNotIn("replaced first line", self.sent)
+        self.assertNotIn("--resume", self.cmd)
+        self.assertEqual(final["work"]["open"], ["1"])
+
     def test_only_last_successful_version_is_used(self):
         self.start()
         second = self.invoke("open")
@@ -128,6 +157,7 @@ class ReviewCycle(unittest.TestCase):
         self.start()
         self.file.write_text(self.file.read_text().replace("fixed", "bad"))
         self.freeze()
+        next(iter(self.cfg["work"]["responses"].values()))["action"] = "rebutted"
         self.options["fix_paths"] = []
         result = self.invoke("resolved")
         self.assertEqual(result["diff_review"]["sent_bytes"], 0)
@@ -154,12 +184,8 @@ class ReviewCycle(unittest.TestCase):
                        lambda: self.options.update(fix_paths=[]),
                        lambda: self.options.update(replies={})):
             with self.subTest(change=change):
-                self.agent.pop("model", None)
-                self.agent.pop("session_id", None)
-                self.cfg["scope"] = dict(mode="uncommitted")
-                self.options.clear()
-                self.options.update(phase="initial")
-                self.file.write_text(self.file.read_text().replace("fixed", "bad"))
+                # Each independent case starts with its own repository and work log.
+                self.setUp()
                 self.start()
                 change()
                 self.assert_restart()

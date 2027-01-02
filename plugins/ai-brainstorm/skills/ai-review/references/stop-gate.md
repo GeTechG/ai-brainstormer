@@ -73,3 +73,15 @@ serves all four hosts:
   For authorized fixes follow the [shared fix and regression checks](../SKILL.md#fix-the-cause).
   Compare mechanisms using earlier blocks and fixes in the current session.
   The gate needs no separate review directory or extra judge call.
+
+## Interaction with explicit reviews
+
+The hook remains an opt-in check of a turn. It never advances an explicit
+[work history](work-history.md), approves another trial or substitutes
+for an independent full CLEAN. An adapter may pass `work_id` on the hook
+payload or set `AI_REVIEW_WORK_ID` for the relevant host session only.
+When the identified review is awaiting classification, a decision, missing
+parts, a final pass or stopped by a user budget, the hook yields with a
+warning and allows handoff. Busy or unavailable storage follows the normal
+fail-open warning path. Without identity it cannot infer a relationship.
+Honor any explicit review pause before acting on a hook finding.

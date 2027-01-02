@@ -296,19 +296,31 @@ class RoundContracts(unittest.TestCase):
 
 
 class Guard(unittest.TestCase):
+    def judge(self, name):
+        schema = Path(__file__).resolve().parents[2] / "ai-review/references/findings.schema.json"
+        return dict(name=name, cli="claude", read_only=True, output_schema=str(schema))
+
+    incomplete = dict(ok=True, structured=dict(verdict="INCOMPLETE", findings=[]))
+
     def test_only_one_judge_per_diff(self):
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(["git", "-C", tmp, "init", "-q"], check=True)
-            config = Path(tmp, "round.json")
+            config = Path(tmp, ".raw", "round.json")
+            config.parent.mkdir()
             cfg = dict(project_dir=tmp, raw_dir=str(Path(tmp, ".raw")),
-                       agents=[{"name": "a"}, {"name": "b"}])
+                       agents=[{"name":"a"}, {"name":"b"}])
             for scope, calls in [({"mode": "uncommitted"}, 0), ({"mode": "branch"}, 0),
                                  ({"mode": "full-codebase"}, 2), (None, 2)]:
                 with self.subTest(scope=scope), \
                         patch("sys.argv", ["rr", "--config", str(config)]), \
                         patch("sys.stderr", io.StringIO()), patch("sys.stdout", io.StringIO()) as out, \
-                        patch.object(rr, "run_agent", return_value={"ok": True}) as invoke:
-                    config.write_text(json.dumps(dict(cfg, scope=scope) if scope else cfg))
+                        patch.object(rr, "run_agent", return_value=self.incomplete) as invoke:
+                    actual = dict(cfg)
+                    if scope:
+                        actual["agents"] = [self.judge("a"), self.judge("b")]
+                        actual.update(scope=scope, work=dict(id="audit", cycle="a", after=0), round=1)
+                        actual["expected_fingerprint"] = rr.git_guard_before(actual)["fingerprint"]
+                    config.write_text(json.dumps(actual))
                     self.assertEqual(rr.main(), 0 if calls else 1)
                     self.assertEqual(invoke.call_count, calls)
                     if not calls:
@@ -322,7 +334,7 @@ class Guard(unittest.TestCase):
             config = raw / "round.json"
             cfg = dict(project_dir=tmp, raw_dir=str(raw), round=1,
                        scope={"mode": "branch", "base": "base", "branch": "HEAD"},
-                       agents=[{"name": "judge"}])
+                       work=dict(id="test", cycle="a", after=0), agents=[self.judge("judge")])
 
             def git(*args):
                 subprocess.run(["git", "-C", tmp, "-c", "user.name=T", "-c",
@@ -332,7 +344,7 @@ class Guard(unittest.TestCase):
                 config.write_text(json.dumps(cfg))
                 with patch("sys.argv", ["rr", "--config", str(config), *args]), \
                         patch("sys.stderr", io.StringIO()), patch("sys.stdout", io.StringIO()) as out, \
-                        patch.object(rr, "run_agent", return_value={"ok": True}) as invoke:
+                        patch.object(rr, "run_agent", return_value=self.incomplete) as invoke:
                     status = rr.main()
                     result = json.loads(out.getvalue())
                     self.assertEqual(status, 0 if result["ok"] else 1)
@@ -345,6 +357,7 @@ class Guard(unittest.TestCase):
             git("commit", "--allow-empty", "-qm", "two")
             new = root / "new"
             new.write_text("before")
+            cfg["expected_fingerprint"] = run("--fingerprint")["git_guard"]["fingerprint"]
             saved = run(calls=1)["git_guard"]["fingerprint"]
             cfg["expected_fingerprint"] = saved
             for file in ("state.json", "findings.json"):

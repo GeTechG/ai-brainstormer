@@ -30,7 +30,8 @@ ROUND CONFIG JSON
   "timeout_seconds": 1800,                 # per-agent wall-clock cap
   "round": 1,
   "scope": {"mode":"branch","base":"main","branch":"HEAD"},  # optional review scope
-  "expected_fingerprint": "sha256:...",    # only when reusing same-snapshot work
+  "expected_fingerprint": "sha256:...",    # required for scoped launches
+  "work": {"id":"stable-task-key","cycle":"first","after":0},  # scoped reviews only
   "agents": [
     {"name": "claude", "cli": "claude", "model": null, "effort": null,
      "session_id": null, "prompt_file": "/abs/prompt-claude.md"},
@@ -98,7 +99,7 @@ Either may be null if the CLI did not report usage.
   ]
 }
 
-This script writes ONLY into raw_dir (raw stdout/stderr for debugging). It
+Explicit reviews also keep respondent state in the Git common directory. It
 never touches the curated brainstorms/ files - that is the orchestrator's job.
 Standard library only; no dependencies.
 """
@@ -114,6 +115,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -135,7 +137,8 @@ def _run(cmd, cwd, stdin_text, timeout):
         cmd, cwd=cwd,
         # Marks headless agents so the ai-review stop gate (a Stop hook /
         # opencode plugin they would otherwise load) skips their turns.
-        env=dict(os.environ, AI_REVIEW_JUDGE="1"),
+        env=dict({k: v for k, v in os.environ.items() if k != "AI_REVIEW_WORK_ID"},
+                 AI_REVIEW_JUDGE="1"),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True,
     )
@@ -1280,6 +1283,8 @@ def run_agent(agent, cfg, review_prompt=None):
             active_prompt.encode("utf-8")).hexdigest()
         return res
 
+    invocation = uuid.uuid4().hex
+
     def _invoke(prompt_override=None, agent_override=None):
         try:
             return _dispatch(prompt_override, agent_override)
@@ -1305,8 +1310,8 @@ def run_agent(agent, cfg, review_prompt=None):
             return _stamp_prompt_telemetry(
                 run_agy(active_agent, project_dir, active_prompt, timeout),
                 active_prompt)
-        last_msg = os.path.join(raw_dir, "round-%s-%s.codex-last.txt"
-                                % (rnd, agent["name"]))
+        last_msg = os.path.join(raw_dir, "round-%s-%s-%s.attempt%d.codex-last.txt"
+                                % (rnd, agent["name"], invocation, len(attempts) + 1))
         return _stamp_prompt_telemetry(
             run_codex(active_agent, project_dir, active_prompt, timeout, last_msg),
             active_prompt)
@@ -1410,11 +1415,13 @@ def run_agent(agent, cfg, review_prompt=None):
         err_data = attempt.pop("_stderr", "")
         for suffix, data in (("stdout", out_data), ("stderr", err_data)):
             try:
-                attempt_path = os.path.join(raw_dir, "round-%s-%s.attempt%s.%s.log"
-                                            % (rnd, agent["name"], attempt_no, suffix))
+                attempt_path = os.path.join(raw_dir, "round-%s-%s-%s.attempt%s.%s.log"
+                                            % (rnd, agent["name"], invocation, attempt_no, suffix))
                 with open(attempt_path, "w", encoding="utf-8") as fh:
                     fh.write(data)
                 attempts[attempt_no - 1]["log_files"][suffix] = attempt_path
+                if "scope" in cfg:
+                    continue
                 legacy_path = os.path.join(raw_dir, "round-%s-%s.%s.log"
                                            % (rnd, agent["name"], suffix))
                 with open(legacy_path, "w", encoding="utf-8") as fh:
@@ -1549,7 +1556,8 @@ def do_check(probe_claude=False, clis=None):
             pr = subprocess.run(
                 ["claude", "-p", "--output-format", "json",
                  "--tools", "", "--no-session-persistence", "--permission-mode", "dontAsk"],
-                env=dict(os.environ, AI_REVIEW_JUDGE="1"),
+                env=dict({k: v for k, v in os.environ.items() if k != "AI_REVIEW_WORK_ID"},
+                 AI_REVIEW_JUDGE="1"),
                 input="reply OK", capture_output=True, text=True, timeout=60)
             obj = _last_json_object(pr.stdout or "")
             if obj and obj.get("subtype") == "success" and not obj.get("is_error"):
@@ -1715,6 +1723,9 @@ def validate_raw_dir(project_dir, raw_dir):
 def main():
     ap = argparse.ArgumentParser(description="Run one round of an AI brainstorm.")
     ap.add_argument("--config", help="path to round config JSON")
+    ap.add_argument("--work", choices=("status", "classify", "decide", "close", "import", "abandon"),
+                    help="respondent-only transition, no agents")
+    ap.add_argument("--record", help="private JSON file for --work")
     ap.add_argument("--fingerprint", action="store_true",
                     help="with --config, check the current snapshot without calling agents")
     ap.add_argument("--check", action="store_true",
@@ -1726,6 +1737,9 @@ def main():
                        help="with --check, opt in to a paid Claude round-trip")
     probe.add_argument("--no-probe-claude", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
+
+    if (args.work and (args.fingerprint or args.check)) or (args.record and not args.work):
+        ap.error("use --work separately with --config")
 
     if args.check:
         return do_check(probe_claude=args.probe_claude, clis=args.cli)
@@ -1758,35 +1772,60 @@ def main():
         print(json.dumps(out, indent=2))
         return 0 if out["ok"] else 1
 
-    os.makedirs(cfg["raw_dir"], exist_ok=True)
+    scoped = "scope" in cfg
+    if not scoped and (args.work or "work" in cfg or "diff_review" in cfg
+                       or any("frozen_diff_file" in a for a in cfg.get("agents", []))):
+        print(json.dumps({"ok": False, "error": "review requires scope"}))
+        return 1
+    try:
+        if not args.work:
+            os.makedirs(cfg["raw_dir"], exist_ok=True)
+            validate_agents(cfg)
+        if scoped:
+            import review_work
+            record = json.loads(Path(args.record).read_bytes()) if args.record else None
+            out = review_work.run(cfg, guard_before, lambda: launch(cfg, guard_before),
+                                  args.work, record)
+        else:
+            out = launch(cfg, guard_before)
+    except (OSError, ImportError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        out = {"ok": False, "error": str(exc), "results": []}
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0 if out["ok"] else 1
+
+
+def validate_agents(cfg):
     agents = cfg["agents"]
     if not agents:
-        print(json.dumps({"ok": False, "error": "no agents in config"}))
-        return 1
-
-    # Brainstorms omit scope. Only whole-codebase reviews split work among specialists.
+        raise ValueError("no agents in config")
     if "scope" in cfg and cfg["scope"].get("mode") != "full-codebase" and len(agents) > 1:
-        print(json.dumps({"ok": False, "error": "diff review requires one judge per config",
-                          "results": []}))
-        return 1
-
+        raise ValueError("diff review requires one judge per config")
     names = [a.get("name") for a in agents]
     if (not all(isinstance(n, str) and n and os.path.basename(n) == n for n in names)
             or len(set(names)) != len(names) or not isinstance(cfg.get("round", 0), int)):
-        print(json.dumps({"ok": False, "error": "expected unique agent names without paths and integer round"}))
-        return 1
+        raise ValueError("expected unique agent names without paths and integer round")
+    schema = Path(__file__).resolve().parents[2] / "ai-review/references/findings.schema.json"
+    if "scope" not in cfg:
+        if any(a.get("output_schema") and Path(a["output_schema"]).resolve() == schema for a in agents):
+            raise ValueError("review requires scope")
+    else:
+        expected = json.loads(schema.read_bytes())
+        for a in agents:
+            if (a.get("cli") not in ("codex", "claude", "agy", "antigravity")
+                    or a.get("read_only") is not True or not a.get("output_schema")
+                    or json.loads(Path(a["output_schema"]).read_bytes()) != expected):
+                raise ValueError("review requires read-only judges with the findings schema")
 
+
+def launch(cfg, guard_before):
+    agents = cfg["agents"]
     review = None
     if "diff_review" in cfg:
         import diff_review
-        try:
-            snapshot = _review_snapshot(cfg, guard_before["git_root"], guard_before["before"])
-            if len(agents) != 1:
-                raise ValueError("diff_review requires one judge")
-            review = diff_review.Review(cfg, agents[0], snapshot, _full_prompt)
-        except (OSError, KeyError, TypeError, ValueError) as exc:
-            print(json.dumps({"ok": False, "error": "invalid diff review: %s" % exc, "results": []}))
-            return 1
+        snapshot = _review_snapshot(cfg, guard_before["git_root"], guard_before["before"])
+        if len(agents) != 1:
+            raise ValueError("diff_review requires one judge")
+        review = diff_review.Review(cfg, agents[0], snapshot, _full_prompt)
 
     sys.stderr.write("Running round %s with %d agent(s) in parallel...\n"
                      % (cfg.get("round", "?"), len(agents)))
@@ -1817,8 +1856,7 @@ def main():
     }
     if review:
         out["diff_review"] = review.finish(result, out["ok"])
-    print(json.dumps(out, indent=2, ensure_ascii=False))
-    return 0 if out["ok"] else 1
+    return out
 
 
 if __name__ == "__main__":

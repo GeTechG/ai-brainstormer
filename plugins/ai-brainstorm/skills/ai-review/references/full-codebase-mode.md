@@ -31,6 +31,11 @@ when the same specialty covers different areas. Empty `areas` means all source.
 
 ## Run and merge
 
+Declare every batch in [work.parts](work-history.md) and give each
+config its own part. A resumed clean batch needs an independent fresh
+full round of all assignments before closure. Classify shared mechanisms
+and check the work action before fixes.
+
 - Use the specialist input in [review prompts](review-prompts.md) with the
   assigned directories and dimensions. Every finding requires
   `pre_existing: false`. All material problems count, regardless of age.
