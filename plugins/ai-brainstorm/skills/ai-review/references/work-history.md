@@ -35,7 +35,9 @@ Add these top-level fields to the normal runner config, including on resume.
   could start another cycle. Local rounds advance by one. Copy any stricter
   limit from state. Set `work.policy.max_total` for a hard work-wide budget.
   Reserve the last available round for a fresh full pass. Set positive integer
-  limits initially. Further launches can tighten stored limits.
+  limits initially. Further launches can tighten stored limits. Only an explicit
+  owner `--work extend` can raise `max_total` or `max_rounds`, preserving all
+  history and keeping `review_at` and `block_at` unchanged.
 - `after` is the durable total **before** this round. Get it from
   `--work status`. For chunks or specialist batches declare the entire ordered
   `work.parts` list (e.g. `["storage","api"]`) and this config's `work.part`.
@@ -61,12 +63,14 @@ python3 "$runner" --config "$cfg" --work status
 python3 "$runner" --config "$cfg"
 python3 "$runner" --config "$cfg" --work classify --record "$raw/causes.json"
 python3 "$runner" --config "$cfg" --work decide --record "$raw/decision.json"
+python3 "$runner" --config "$cfg" --work extend --record "$raw/extension.json"
 python3 "$runner" --config "$cfg" --work close --record "$raw/closure.json"
 ```
 
 Check exit status, `ok`, Git guard, all results and `work.action`.
 `--work status` also returns private `history`, including current reservation,
-completed parts, issues, causes, decisions and round summaries. After a lost
+completed parts, issues, causes, decisions, extensions and round summaries, plus
+`budget_request` when no round is in flight. After a lost
 response, consult this first. Never resend a recorded part. Restore the original
 slot from `history.current` for a retry. If necessary restart the affected
 judge with full input and no session. Use fresh sessions after timeout or lost
@@ -87,7 +91,7 @@ and read status again.
 | All full parts clean | `CLEAN` | Reconcile open items and coverage, then close directly without another judge |
 | Closure accepted | `CLOSED` | Hand off the verified snapshot and clean up this run |
 | Changed snapshot after closure | `reopen_full` | Check the changed scope independently. An unresolved result re-enters the accumulated gates |
-| Absolute user budget exhausted | `limit` | Report outstanding work. No override by advisor |
+| Absolute user budget exhausted | `limit` | Report outstanding work. No override by advisor. Continue only after explicit owner `--work extend` |
 
 Full, incremental verification and independent final rounds each count once.
 A fallback full restart within a slot, transport retry or schema repair never
@@ -171,6 +175,39 @@ Enforce the recorded conditions yourself. Ask for approval before changing
 accepted scope. A decision authorizes an attempt only. It never grants
 CLEAN, resolves a finding, overrides report-only mode or lifts a user limit.
 
+## Owner budget extension
+
+Only the owner (user) can extend a review budget. Never self-authorize, reuse
+an advisor or earlier authorization, mint a new `work.id` or edit the journal
+manually. On `limit` (or an exhausted `max_rounds`), report the open issues,
+completed rounds and `work.request` (or `budget_request` from `--work status`),
+and wait for explicit owner approval.
+
+With owner approval, copy the current budget ticket (`work.request` on `limit`,
+or `budget_request` from `--work status`) to `extension.json` as `ticket`, supply
+a higher finite integer `max_total` (when already set, strictly above both the
+stored limit and `total`) and/or `max_rounds`, plus distinct `authorization` and
+nonempty `reason`:
+
+```json
+{
+  "ticket": {"work": "...", "kind": "budget", "total": 10, "max_total": 10, "max_rounds": 10, "extensions": 0, "...": "..."},
+  "max_total": 15,
+  "authorization": "Owner approved +5 rounds on 2027-01-02 after reviewing open findings",
+  "reason": "Complete redesign fix, verification and independent final pass"
+}
+```
+
+Run `--work extend --record "$raw/extension.json"` with a pinned snapshot and no
+active unfinished round (`resume`/`drift`). The runner rejects attempts to raise
+`review_at` or `block_at`, remove `max_total`, replay a stale ticket or reuse an
+authorization across decisions or extensions. All prior rounds, issues, causes,
+failure counts and decisions stay intact, and any pending gate (`classify`,
+`decide`, `FINAL_REQUIRED`, `reopen_full`) still applies immediately afterward.
+Update `work.policy.max_total` and `max_rounds` in later round configs (or omit
+them to inherit stored limits), because supplying lower values tightens the
+stored budget again.
+
 ## Closure and merge queue
 
 On a current independent full CLEAN, check every part's hash and assignment,
@@ -197,9 +234,9 @@ independent pre-existing findings advisory and outside the repair scope.
 One versioned JSON record and lock per hashed id live under
 `$(git rev-parse --git-common-dir)/ai-review-work/`. Cleanup removes only
 this run's review directory. Keep the private journal for reopening. It
-retains counters, slot metadata, hashes, material evidence, responses and
-decision text. It omits patches, raw transcripts, prompts and provider
-sessions. Redact secrets in evidence. The runner uses POSIX advisory file
+retains counters, slot metadata, hashes, material evidence, responses,
+decision text and budget extension records. It omits patches, raw transcripts,
+prompts and provider sessions. Redact secrets in evidence. The runner uses POSIX advisory file
 locks and atomic replacement. It needs a writable Git common directory and a
 filesystem supporting these operations. Linked worktrees share history.
 Separate clones do not. Use a single shared coordinator checkout for the

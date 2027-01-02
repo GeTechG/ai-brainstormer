@@ -1723,7 +1723,7 @@ def validate_raw_dir(project_dir, raw_dir):
 def main():
     ap = argparse.ArgumentParser(description="Run one round of an AI brainstorm.")
     ap.add_argument("--config", help="path to round config JSON")
-    ap.add_argument("--work", choices=("status", "classify", "decide", "close", "import", "abandon"),
+    ap.add_argument("--work", choices=("status", "classify", "decide", "extend", "close", "import", "abandon"),
                     help="respondent-only transition, no agents")
     ap.add_argument("--record", help="private JSON file for --work")
     ap.add_argument("--fingerprint", action="store_true",

@@ -12,6 +12,9 @@ CAUSE = ("invariant", "owner", "mechanism")
 DECISION = ("acceptance", *CAUSE, "attempts", "counterexamples", "false_assumption",
             "alternative", "narrowing", "compatibility", "choice", "evidence",
             "continue_if", "stop_if", "tests", "consultation")
+EXTEND_FIELDS = ("authorization", "reason")
+EXTEND_LIMITS = ("max_total", "max_rounds")
+PLACEHOLDERS = ("n/a", "todo", "tbd", "none", "-", "...")
 DEFAULTS = dict(review_at=10, block_at=20, max_total=None)
 
 
@@ -65,7 +68,7 @@ def location(root, identity):
 
 def initial():
     return dict(version=1, total=0, cycles={}, current=None, issues={}, decisions=[],
-                causes={}, policy={}, last=None, rounds=[])
+                extensions=[], causes={}, policy={}, last=None, rounds=[])
 
 
 def configure(state, cfg, work):
@@ -117,6 +120,23 @@ def request(state):
                            "with this ticket, strategy and evidence. Recheck status before edits.")
 
 
+def budget_request(state):
+    """Owner-only ticket for extending budget limits. Never relaxes review_at or block_at."""
+    return dict(work=state["key"], kind="budget", total=state["total"],
+                max_total=state["policy"]["max_total"], max_rounds=state["max_rounds"],
+                extensions=len(state.get("extensions", [])), required=list(EXTEND_FIELDS),
+                limits=list(EXTEND_LIMITS),
+                resume="Obtain explicit owner approval. Supply --work extend --record FILE "
+                       "with this ticket, new max_total and/or max_rounds, authorization "
+                       "and reason. Recheck status before edits.")
+
+
+def used_authorizations(state):
+    return {item["authorization"].casefold()
+            for group in (state.get("decisions", ()), state.get("extensions", ()))
+            for item in group if "authorization" in item}
+
+
 def status(state, fp):
     slot = state["current"]
     last = state["last"] or {}
@@ -146,6 +166,8 @@ def status(state, fp):
         result["round"] = state["cycles"][state["active"]]
     if action == "decide":
         result["request"] = request(state)
+    elif action == "limit":
+        result["request"] = budget_request(state)
     return result
 
 
@@ -172,7 +194,7 @@ def decide(state, record):
     require(ticket and isinstance(record, dict) and record.get("ticket") == ticket,
             "missing or stale architecture ticket")
     data = fields(record, ticket["required"])
-    require(not any(v.casefold() in ("n/a", "todo", "tbd", "none", "-", "...") for v in data.values()),
+    require(not any(v.casefold() in PLACEHOLDERS for v in data.values()),
             "incomplete architecture record")
     code = cause_key(data)
     if ticket["repeated"]:
@@ -189,16 +211,57 @@ def decide(state, record):
     if strategy == "retain" or any(d["choice"].casefold() == data["choice"].casefold()
                                    for d in state["decisions"]):
         data.update(fields(record, ["new_grounds"]))
-        require(data["new_grounds"].casefold() not in ("n/a", "todo", "tbd", "none", "-", "..."),
+        require(data["new_grounds"].casefold() not in PLACEHOLDERS,
                 "retain requires new grounds")
     for previous in state["decisions"]:
         for name in ("evidence", "new_grounds", "authorization"):
             if name in data:
                 require(data[name].casefold() != previous.get(name, "").casefold(),
                         "reused decision grounds")
+    if "authorization" in data:
+        require(data["authorization"].casefold() not in used_authorizations(state),
+                "reused decision grounds")
     for c in data["addresses"]:
         state["causes"][c]["reviewed"] = state["total"]
     state["decisions"].append(dict(**data, total=state["total"], kind=ticket["kind"]))
+
+
+def extend(state, record):
+    """Explicit owner budget extension. Preserves all history and review thresholds."""
+    require(not state["current"], "finish or abandon the active round before extending budget")
+    ticket = budget_request(state)
+    allowed = {"ticket", *EXTEND_FIELDS, *EXTEND_LIMITS}
+    require(isinstance(record, dict) and record.keys() <= allowed,
+            "invalid budget extension record")
+    require(record.get("ticket") == ticket, "missing or stale budget ticket")
+    data = fields(record, EXTEND_FIELDS)
+    require(not any(v.casefold() in PLACEHOLDERS for v in data.values()),
+            "incomplete budget extension record")
+    require(data["authorization"].casefold() not in used_authorizations(state),
+            "reused authorization")
+    before, after = {}, {}
+    if "max_total" in record:
+        old = state["policy"]["max_total"]
+        require(old is not None, "max_total is not set; tighten via config instead")
+        value = number(record["max_total"])
+        require(value > old and value > state["total"],
+                "max_total must exceed current limit and completed rounds")
+        before["max_total"], after["max_total"] = old, value
+    if "max_rounds" in record:
+        old = state["max_rounds"]
+        value = number(record["max_rounds"])
+        require(value > old, "max_rounds must exceed current limit")
+        before["max_rounds"], after["max_rounds"] = old, value
+    require(after, "specify a higher max_total or max_rounds")
+    if "max_total" in after:
+        state["policy"]["max_total"] = after["max_total"]
+    if "max_rounds" in after:
+        state["max_rounds"] = after["max_rounds"]
+    entry = dict(total=state["total"], before=before, after=after, **data)
+    if state["cycles"]:
+        entry["cycle"] = state["active"]
+        entry["round"] = state["cycles"][state["active"]]
+    state.setdefault("extensions", []).append(entry)
 
 
 def close(state, record, info):
@@ -427,6 +490,15 @@ def stop_reason(root, identity):
                     "before any more repairs." % action)
 
 
+def validate_extend_config(state, work):
+    supplied = work.get("policy", {})
+    require(isinstance(supplied, dict) and supplied.keys() <= DEFAULTS.keys(), "invalid policy")
+    for name in ("review_at", "block_at"):
+        if name in supplied:
+            value = number(supplied[name])
+            require(value <= state["policy"][name], "cannot relax work limits")
+
+
 def run(cfg, guard, launch, action=None, record=None):
     work = cfg.get("work")
     require(isinstance(work, dict) and work.get("id"), "explicit review requires work.id")
@@ -435,10 +507,16 @@ def run(cfg, guard, launch, action=None, record=None):
     fp = guard["fingerprint"]
     path = location(guard["git_root"], identity)
     with locked(path.with_suffix(".lock")):
-        state = json.loads(path.read_bytes()) if path.exists() else initial()
+        exists = path.exists()
+        state = json.loads(path.read_bytes()) if exists else initial()
         require(isinstance(state, dict) and state.get("version") == 1, "unsupported work history version")
         require(state.setdefault("key", path.stem) == path.stem, "work identity mismatch")
-        configure(state, cfg, work)
+        state.setdefault("extensions", [])
+        if action == "extend":
+            require(exists, "no existing work history to extend")
+            validate_extend_config(state, work)
+        elif action != "status" or not exists:
+            configure(state, cfg, work)
         info = status(state, fp)
 
         def save():
@@ -446,11 +524,16 @@ def run(cfg, guard, launch, action=None, record=None):
 
         try:
             if action == "status":
-                return dict(ok=True, work=info, history=state)
+                out = dict(ok=True, work=info, history=state)
+                if exists and not state["current"]:
+                    out["budget_request"] = budget_request(state)
+                return out
             require(cfg.get("expected_fingerprint") == fp, "pin expected_fingerprint")
             if action:
                 if action == "import":
                     migrate(state, record)
+                elif action == "extend":
+                    extend(state, record)
                 elif action == "abandon":
                     require(info["action"] == "drift", "only abandon coverage on snapshot drift")
                     slot = state["current"]

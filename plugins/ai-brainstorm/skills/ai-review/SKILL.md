@@ -60,7 +60,9 @@ For **every explicit review** follow [work history and repair decisions](referen
 Recover the stable project-supplied `work.id` across cycles, directories,
 sessions, merges and reopenings. If new, assign an opaque id once and
 return it for the caller to retain. Resolve ambiguous identity or migrate
-legacy records before starting. Never use a fresh id to reset the budget.
+legacy records before starting. Never use a fresh id to reset the budget;
+only the owner can extend `max_total` or `max_rounds` via `--work extend`,
+preserving full history and all architecture/exception gates.
 Check `--work status` before launch, resume and edits. Keep the journal,
 responses and decisions private to the respondent. Stop gate checks are
 separate and cannot clear this review.
@@ -152,8 +154,10 @@ separate and cannot clear this review.
    include the separate working-tree fix diff explicitly. Never stage
    unrelated files or push. Repeat on the updated scope while a specific
    check can change the result. Respect `max_rounds` (default 10) and reserve
-   the last round for a fresh full check of the final diff. At the cap
-   distinguish unverified fixes from judge-confirmed resolutions.
+   the last round for a fresh full check of the final diff. At `limit` or cap,
+   report outstanding work and distinguish unverified fixes from judge-confirmed
+   resolutions; extend the budget only after explicit owner approval via
+   `--work extend`.
 
 ## Fix the cause
 

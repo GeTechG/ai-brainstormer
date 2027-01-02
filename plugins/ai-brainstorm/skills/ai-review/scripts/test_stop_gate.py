@@ -76,6 +76,21 @@ class HookState(unittest.TestCase):
             self.assertNotIn("decision", json.loads(buf.getvalue()))
             self.assertIsNone(rw.stop_reason(root, "other"))
 
+    def test_explicit_limit_yields_until_owner_extends_budget(self):
+        import review_work as rw
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(["git", "init", "-q", root], check=True)
+            state = rw.initial()
+            state.pop("extensions")  # verify compatibility with pre-extension v1 journals
+            state.update(total=10, policy=dict(review_at=10, block_at=20, max_total=10),
+                         key="test", max_rounds=10)
+            rw.location(root, "task").write_text(json.dumps(state))
+            self.assertIn("limit", rw.stop_reason(root, "task"))
+            rw.extend(state, dict(ticket=rw.budget_request(state), max_total=15,
+                                  authorization="owner-ext", reason="continue review"))
+            rw.location(root, "task").write_text(json.dumps(state))
+            self.assertIn("decide", rw.stop_reason(root, "task"))
+
     def test_block_delivers_fix_guidance_to_respondent_on_each_host(self):
         issue = "job.py:8 - two terminal events notify twice"
         verdict = {"ok": True, "verdict": "BLOCK: duplicate notification\n" + issue}

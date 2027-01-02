@@ -380,6 +380,194 @@ class Work(unittest.TestCase):
         self.invoke(ok=False)
         self.assertEqual(len(self.calls), 2)
 
+    def test_owner_budget_extension_preserves_history_and_gates(self):
+        self.work.update(id="budget-ext", policy=dict(review_at=2, block_at=3, max_total=2))
+        self.cfg["max_rounds"] = 2
+        info = self.classify(self.invoke(findings=[("F1", "writer")]), AUTH)
+        self.assertEqual(info["action"], "continue")
+        self.advance(info)
+        info = self.classify(self.invoke(findings=[("F2", "writer")]), AUTH)
+        self.assertEqual(info["action"], "limit")
+        ticket = info["request"]
+        self.assertEqual(ticket["kind"], "budget")
+        self.assertEqual(ticket["max_total"], 2)
+        self.assertEqual(ticket["max_rounds"], 2)
+        self.assertEqual(ticket["extensions"], 0)
+
+        # Normal launch, decide, and silent config relaxation all stay blocked.
+        self.invoke(ok=False)
+        self.invoke("decide", dict(ticket=ticket), ok=False)
+        self.work["policy"]["max_total"] = 5
+        self.invoke(ok=False)
+        self.work["policy"]["max_total"] = 2
+        self.cfg["max_rounds"] = 5
+        self.invoke(ok=False)
+        self.cfg["max_rounds"] = 2
+
+        valid = dict(ticket=ticket, max_total=4, max_rounds=4,
+                     authorization="owner-approval-secret-1",
+                     reason="owner-reason-secret need fix and final verification")
+        for bad in (
+            None,
+            dict(valid, ticket=dict(ticket, extensions=1)),
+            dict(valid, authorization="   "),
+            dict(valid, authorization="n/a"),
+            dict(valid, reason="todo"),
+            dict(ticket=ticket, authorization="owner-ok", reason="missing limits"),
+            dict(valid, review_at=99),
+            dict(valid, block_at=99),
+            dict(valid, max_total=None),
+            dict(valid, max_total=2),
+            dict(valid, max_total=1),
+            dict(valid, max_total=True),
+            dict(valid, max_rounds=2),
+        ):
+            self.invoke("extend", bad, ok=False)
+
+        # Cannot sneak relaxed review_at/block_at via cfg during --work extend.
+        self.work["policy"]["review_at"] = 99
+        self.invoke("extend", valid, ok=False)
+        self.work["policy"]["review_at"] = 2
+
+        # Extend succeeds using existing config; history and review/block gates stay intact.
+        extended = self.invoke("extend", valid)["work"]
+        self.assertEqual(extended["total"], 2)
+        self.assertEqual(extended["policy"], dict(review_at=2, block_at=3, max_total=4))
+        self.assertEqual(extended["max_rounds"], 4)
+        self.assertEqual(extended["open"], ["1", "2"])
+        self.assertEqual(extended["action"], "decide")
+        self.assertEqual(extended["request"]["kind"], "architecture")
+
+        # Stale ticket cannot be replayed.
+        self.invoke("extend", valid, ok=False)
+
+        # --work status reports persisted extended limits even before updating round config.
+        st = self.invoke("status")
+        self.assertEqual(st["work"]["policy"]["max_total"], 4)
+        self.assertEqual(st["work"]["max_rounds"], 4)
+        self.assertEqual(st["budget_request"]["extensions"], 1)
+        self.assertEqual(len(st["history"]["extensions"]), 1)
+        self.assertEqual(st["history"]["extensions"][0]["before"], dict(max_total=2, max_rounds=2))
+        self.assertEqual(st["history"]["extensions"][0]["after"], dict(max_total=4, max_rounds=4))
+
+        # Cannot launch until architecture review is completed.
+        self.work.pop("policy")
+        self.cfg.pop("max_rounds")
+        self.advance(extended)
+        self.invoke(ok=False)
+        decided = self.invoke("decide", decision(extended["request"]))["work"]
+        self.assertEqual(decided["action"], "continue")
+
+        # Round 3 hits block_at=3 (exception) and cannot reuse the budget extension authorization.
+        info = self.classify(self.invoke(findings=[("F3", "other")]), OTHER)
+        self.assertEqual(info["total"], 3)
+        self.assertEqual(info["action"], "decide")
+        self.assertEqual(info["request"]["kind"], "exception")
+        exc_record = dict(decision(info["request"], "proof 3"), **OTHER,
+                          strategy="retain", new_grounds="new fixture 3",
+                          authorization="OWNER-APPROVAL-SECRET-1")
+        self.invoke("decide", exc_record, ok=False)
+        exc_record["authorization"] = "owner-exception-approval-3"
+        info = self.invoke("decide", exc_record)["work"]
+        self.assertEqual(info["action"], "continue")
+
+        # Round 4 finishes CLEAN and closes with full history intact.
+        self.advance(info)
+        info = self.invoke()["work"]
+        self.assertEqual(info["total"], 4)
+        self.assertEqual(info["action"], "CLEAN")
+        self.assertEqual(self.close(info)["action"], "CLOSED")
+        history = self.invoke("status")["history"]
+        self.assertEqual(len(history["rounds"]), 4)
+        self.assertEqual(len(history["issues"]), 3)
+        self.assertEqual(len(history["decisions"]), 2)
+        self.assertEqual(len(history["extensions"]), 1)
+        for _, prompt in self.calls:
+            for secret in ("owner-approval-secret", "owner-reason-secret"):
+                self.assertNotIn(secret, prompt)
+
+    def test_owner_extend_max_rounds_reopen_active_slot_and_reuse(self):
+        # Cannot extend an unused work identity.
+        self.work.update(id="never-started")
+        self.invoke("extend", dict(ticket={}, max_rounds=12, authorization="a", reason="b"), ok=False)
+        self.assertFalse(rw.location(self.root, "never-started").exists())
+
+        # Extend max_rounds alone when max_total is unset, staying in the same cycle.
+        self.work.update(id="local-budget")
+        self.cfg["max_rounds"] = 1
+        info = self.classify(self.invoke(findings=[("F1", "writer")]), AUTH)
+        self.advance(info)
+        self.assertIn("max_rounds", self.invoke(ok=False)["error"])
+        st = self.invoke("status")
+        ticket = st["budget_request"]
+        self.assertIsNone(ticket["max_total"])
+        self.assertEqual(ticket["max_rounds"], 1)
+        self.invoke("extend", dict(ticket=ticket, max_total=5, authorization="ext-bad",
+                                   reason="cannot extend unset max_total"), ok=False)
+        ext = self.invoke("extend", dict(ticket=ticket, max_rounds=3, authorization="ext-rounds-1",
+                                         reason="allow repair and final check in same cycle"))["work"]
+        self.assertEqual(ext["max_rounds"], 3)
+        self.assertEqual(ext["action"], "continue")
+        self.cfg["max_rounds"] = 3
+        self.work["policy"] = dict(max_total=2)
+        info = self.invoke()["work"]
+        self.assertEqual(info["total"], 2)
+        self.assertEqual(info["cycle"], "first")
+        self.assertEqual(info["round"], 2)
+        self.assertEqual(self.close(info)["action"], "CLOSED")
+
+        # After CLOSED + code change at max_total, status is limit; extending transitions to reopen_full.
+        self.advance(info, "reopen")
+        st = self.invoke("status")
+        self.assertEqual(st["work"]["action"], "limit")
+        self.assertEqual(st["work"]["request"], st["budget_request"])
+        # Reusing prior extension authorization is rejected.
+        self.invoke("extend", dict(ticket=st["work"]["request"], max_total=4,
+                                   authorization="EXT-ROUNDS-1", reason="reopen check"), ok=False)
+        ext2 = self.invoke("extend", dict(ticket=st["work"]["request"], max_total=4,
+                                          authorization="ext-reopen-2",
+                                          reason="owner approved post-merge recheck"))["work"]
+        self.assertEqual(ext2["action"], "reopen_full")
+        self.assertEqual(ext2["policy"]["max_total"], 4)
+
+        # Cannot extend while an incomplete multi-part round slot is active.
+        self.work.update(parts=["a", "b"], part="a", repartition="split for recheck",
+                         policy=dict(max_total=4))
+        first_part = self.invoke(findings=[("F2", "writer")])["work"]
+        self.assertEqual(first_part["action"], "resume")
+        active_status = self.invoke("status")
+        self.assertNotIn("budget_request", active_status)
+        self.invoke("extend", dict(ticket=st["work"]["request"], max_total=6,
+                                   authorization="ext-active-3", reason="mid-slot"), ok=False)
+        self.work["part"] = "b"
+        second_part = self.invoke(findings=[("F3", "writer")])["work"]
+        self.assertEqual(second_part["total"], 3)
+        # Recurring AUTH after previous closure and extension still counts as a failed fix.
+        after_classify = self.classify(dict(work=second_part), AUTH, OTHER)
+        history = self.invoke("status")["history"]
+        self.assertEqual(len(history["extensions"]), 2)
+        self.assertEqual(sorted(c["failures"] for c in history["causes"].values()), [0, 1])
+        self.assertEqual(after_classify["action"], "continue")
+
+        # Tightening max_total below completed rounds requires extending strictly above total.
+        self.work.update(id="tightened-below-total", cycle="first", after=0, parts=["main"], part="main",
+                         policy=dict(review_at=10, block_at=20, max_total=3))
+        self.work.pop("repartition", None)
+        self.work.pop("responses", None)
+        self.cfg["round"] = 1
+        self.cfg["max_rounds"] = 5
+        self.move("tightened")
+        self.pin()
+        imported = self.invoke("import", dict(total=5, source="verified legacy", issues=[]))["work"]
+        self.assertEqual(imported["action"], "limit")
+        self.invoke("extend", dict(ticket=imported["request"], max_total=5,
+                                   authorization="ext-too-small", reason="still at total"), ok=False)
+        raised = self.invoke("extend", dict(ticket=imported["request"], max_total=6,
+                                            authorization="ext-above-total",
+                                            reason="grant one more round above imported total"))["work"]
+        self.assertEqual(raised["action"], "continue")
+        self.assertEqual(raised["policy"]["max_total"], 6)
+
 
 if __name__ == "__main__":
     unittest.main()
